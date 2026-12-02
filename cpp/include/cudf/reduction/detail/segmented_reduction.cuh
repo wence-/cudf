@@ -5,8 +5,7 @@
 
 #pragma once
 
-#include "reduction_operators.cuh"
-
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/reduction/detail/reduction_policy.cuh>
@@ -28,6 +27,9 @@
 
 namespace cudf {
 namespace reduction {
+
+namespace algebra = cudf::detail::algebra;
+
 namespace detail {
 
 /**
@@ -63,7 +65,7 @@ void segmented_reduce(InputIterator d_in,
                       OutputType initial_value,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
-  requires(not cudf::concepts::fixed_point<OutputType>)
+  requires(not cudf::concepts::fixed_point<OutputType> and not algebra::monoid<BinaryOp>)
 {
   auto const num_segments = static_cast<size_type>(std::distance(d_offset_begin, d_offset_end)) - 1;
   auto const binary_op    = cudf::detail::cast_functor<OutputType>(op);
@@ -78,34 +80,65 @@ void segmented_reduce(InputIterator d_in,
                                        cudf::detail::make_env(stream, mr.get_temporary_mr())));
 }
 
-template <typename InputIterator,
+/**
+ * @brief Combine the states of a leaf in each of the segments of the input range.
+ *
+ * The reduction folds over a permutation of each segment, so the leaf must be commutative.
+ *
+ * @tparam Leaf            The leaf of `cudf::detail::algebra` whose states are combined
+ * @tparam InputIterator   Input iterator type, yielding lifted states
+ * @tparam OffsetIterator  Offsets iterator type
+ * @tparam OutputIterator  Output iterator type, accepting states
+ *
+ * @param d_in           Input data iterator
+ * @param d_offset_begin Begin iterator to segment indices
+ * @param d_offset_end   End iterator to segment indices
+ * @param d_out          Output data iterator
+ * @param leaf           The leaf
+ * @param initial_value  The state each segment starts from
+ * @param stream         CUDA stream used for device memory operations and kernel launches
+ * @param mr             Memory resources whose temporary resource is used for scratch allocations
+ */
+template <algebra::commutative_monoid Leaf,
+          typename InputIterator,
           typename OffsetIterator,
-          typename OutputIterator,
-          typename BinaryOp,
-          typename OutputType = cuda::std::iter_value_t<OutputIterator>>
-void segmented_reduce(InputIterator,
-                      OffsetIterator,
-                      OffsetIterator,
-                      OutputIterator,
-                      BinaryOp,
-                      OutputType,
-                      cuda::stream_ref,
-                      cudf::memory_resources)
+          typename OutputIterator>
+void segmented_reduce(InputIterator d_in,
+                      OffsetIterator d_offset_begin,
+                      OffsetIterator d_offset_end,
+                      OutputIterator d_out,
+                      Leaf const& leaf,
+                      typename Leaf::state_type const& initial_value,
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
-  CUDF_FAIL(
-    "Unsupported data types called on segmented_reduce. Only numeric and chrono types are "
-    "supported.");
+  using BinaryOp          = algebra::combine_fn<Leaf>;
+  auto const num_segments = static_cast<size_type>(std::distance(d_offset_begin, d_offset_end)) - 1;
+  auto const binary_op    = BinaryOp{leaf};
+
+  auto const env = [&] {
+    if constexpr (requires { Leaf::block_reduce_algorithm; }) {
+      return cudf::detail::make_env(
+        stream,
+        mr.get_temporary_mr(),
+        cuda::execution::tune(segmented_block_reduce_policy<typename Leaf::state_type,
+                                                            cuda::std::iter_value_t<OffsetIterator>,
+                                                            BinaryOp,
+                                                            Leaf::block_reduce_algorithm>{}));
+    } else {
+      return cudf::detail::make_env(stream, mr.get_temporary_mr());
+    }
+  }();
+  CUDF_CUDA_TRY(cub::DeviceSegmentedReduce::Reduce(
+    d_in, d_out, num_segments, d_offset_begin, d_offset_begin + 1, binary_op, initial_value, env));
 }
 
 /**
- * @brief Compute reduction by the compound operator (reduce and transform)
+ * @brief Compute reduction by an aggregation that finalizes the state of its leaf (reduce
+ * and transform)
  *
- * The reduction operator must have an `intermediate::compute_result()` method.
- * This method performs reduction using binary operator `Op::Op` and calculates the
- * result to `OutputType` using `compute_result()` through the transform method.
- *
- * @tparam Op              Reduction operator
- * @tparam InputIterator   Input iterator type
+ * @tparam Aggregation     The aggregation of `cudf::detail::algebra`
+ * @tparam InputIterator   Input iterator type, yielding lifted states of the aggregation's leaf
  * @tparam OffsetIterator  Offsets iterator type
  * @tparam OutputIterator  Output iterator type
  *
@@ -113,65 +146,45 @@ void segmented_reduce(InputIterator,
  * @param d_offset_begin Begin iterator to segment indices
  * @param d_offset_end   End iterator to segment indices
  * @param d_out          Output data iterator
- * @param op             The reduction operator
- * @param ddof           Delta degrees of freedom used for standard deviation and variance
+ * @param aggregation    The aggregation
  * @param d_valid_counts Number of valid values per segment
  * @param stream         CUDA stream used for device memory operations and kernel launches
  * @param mr             Memory resources whose temporary resource is used for scratch allocations
  */
-template <typename Op, typename InputIterator, typename OffsetIterator, typename OutputIterator>
+template <algebra::aggregation Aggregation,
+          typename InputIterator,
+          typename OffsetIterator,
+          typename OutputIterator>
+  requires(not algebra::finalizes_to_state<Aggregation>)
 void segmented_reduce(InputIterator d_in,
                       OffsetIterator d_offset_begin,
                       OffsetIterator d_offset_end,
                       OutputIterator d_out,
-                      op::compound_op<Op> op,
-                      size_type ddof,
+                      Aggregation const& aggregation,
                       size_type* d_valid_counts,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
-  using OutputType       = cuda::std::iter_value_t<OutputIterator>;
-  using IntermediateType = cuda::std::iter_value_t<InputIterator>;
-  auto num_segments      = static_cast<size_type>(std::distance(d_offset_begin, d_offset_end)) - 1;
-  auto const initial_value = op.template get_identity<IntermediateType>();
-  auto const binary_op     = cudf::detail::cast_functor<IntermediateType>(op.get_binary_op());
+  using Leaf        = algebra::single_leaf_t<Aggregation>;
+  using OutputType  = algebra::result_t<Aggregation>;
+  auto num_segments = static_cast<size_type>(std::distance(d_offset_begin, d_offset_end)) - 1;
+  auto const leaf   = Leaf{};
 
-  cuda::device_buffer<IntermediateType> intermediate_result{
+  cuda::device_buffer<typename Leaf::state_type> states{
     stream, mr.get_temporary_mr(), static_cast<std::size_t>(num_segments), cuda::no_init};
+  segmented_reduce(
+    d_in, d_offset_begin, d_offset_end, states.data(), leaf, leaf.identity(), stream, mr);
 
-  auto const env = [&] {
-    if constexpr (std::is_same_v<Op, op::variance> || std::is_same_v<Op, op::standard_deviation>) {
-      return cudf::detail::make_env(
-        stream,
-        mr.get_temporary_mr(),
-        cuda::execution::tune(
-          variance_segmented_reduce_policy<IntermediateType,
-                                           cuda::std::iter_value_t<OffsetIterator>,
-                                           std::remove_cv_t<decltype(binary_op)>>{}));
-    } else {
-      return cudf::detail::make_env(stream, mr.get_temporary_mr());
-    }
-  }();
-  CUDF_CUDA_TRY(cub::DeviceSegmentedReduce::Reduce(d_in,
-                                                   intermediate_result.data(),
-                                                   num_segments,
-                                                   d_offset_begin,
-                                                   d_offset_begin + 1,
-                                                   binary_op,
-                                                   initial_value,
-                                                   env));
-
-  // compute the result value from intermediate value in device
-  thrust::transform(
-    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
-    cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator<size_type>{num_segments},
-    d_out,
-    [ir = intermediate_result.data(), op, d_valid_counts, ddof] __device__(auto idx) {
-      auto const count = d_valid_counts[idx];
-      return count > 0 ? op.template compute_result<OutputType>(ir[idx], count, ddof)
-                       : OutputType{0};
-    });
+  // compute the result value from the state in device
+  thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+                    cuda::counting_iterator<size_type>{0},
+                    cuda::counting_iterator<size_type>{num_segments},
+                    d_out,
+                    [states = states.data(), aggregation, d_valid_counts] __device__(auto idx) {
+                      auto const count = d_valid_counts[idx];
+                      return count > 0 ? algebra::finalize(aggregation, states[idx], count)
+                                       : OutputType{0};
+                    });
 }
 
 }  // namespace detail

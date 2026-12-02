@@ -20,35 +20,6 @@
 
 namespace cudf {
 /**
- * @brief Transforms non-null input using `Functor`, and for null, returns `null_replacement`.
- *
- * This functor argument is considered null if second value of functor argument pair is false.
- *
- * @tparam ResultType Output type of `Functor` and null replacement type.
- * @tparam Functor functor to transform first value of argument pair to ResultType.
- */
-template <typename ResultType, typename Functor>
-struct null_replacing_transformer {
-  using type = ResultType;
-  Functor f;
-  type replacement;
-  CUDF_HOST_DEVICE inline null_replacing_transformer(type null_replacement, Functor transformer)
-    : f(transformer), replacement(null_replacement)
-  {
-  }
-
-  template <typename ValueAndValidity>
-  CUDF_HOST_DEVICE inline type operator()(ValueAndValidity const& input)
-  {
-    auto const [value, is_valid] = input;
-    if (is_valid)
-      return f(value);
-    else
-      return replacement;
-  }
-};
-
-/**
  * @brief intermediate struct to calculate mean and variance
  * This is an example case to output a struct from column input.
  *

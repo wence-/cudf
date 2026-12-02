@@ -24,7 +24,7 @@ std::unique_ptr<cudf::column> segmented_all(
   CUDF_EXPECTS(output_dtype == cudf::data_type(cudf::type_id::BOOL8),
                "segmented_all() operation requires output type `BOOL8`");
 
-  using reducer = simple::detail::bool_result_column_dispatcher<op::min>;
+  using reducer = simple::detail::bool_result_column_dispatcher<aggregation::ALL>;
   // A minimum over bool types is used to implement all()
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, null_handling, init, stream, mr);

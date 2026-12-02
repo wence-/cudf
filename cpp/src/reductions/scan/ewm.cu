@@ -28,29 +28,18 @@
 namespace cudf {
 namespace detail {
 
+// The recurrences below are solved by scans of affine maps, each a pair of coefficients
 template <typename T>
-using pair_type = cuda::std::pair<T, T>;
+using pair_type = typename algebra::affine<T>::state_type;
 
-/**
- * @brief functor to be summed over in a prefix sum such that
- * the recurrence in question is solved. See
- * G. E. Blelloch. Prefix sums and their applications. Technical Report
- * CMU-CS-90-190, Nov. 1990. S. 1.4
- * for details
- */
+// The operator of those scans
 template <typename T>
-class recurrence_functor {
- public:
-  __device__ pair_type<T> operator()(pair_type<T> ci, pair_type<T> cj)
-  {
-    return {ci.first * cj.first, ci.second * cj.first + cj.second};
-  }
-};
+using recurrence_functor = algebra::combine_fn<algebra::affine<T>>;
 
 template <typename T>
 struct ewma_functor_base {
   T beta;
-  pair_type<T> const IDENTITY{T{1}, T{0}};
+  pair_type<T> const IDENTITY{algebra::affine<T>{}.identity()};
 };
 
 template <typename T, bool is_numerator>

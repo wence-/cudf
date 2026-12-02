@@ -8,6 +8,7 @@
 #include "counts.hpp"
 #include "update_validity.hpp"
 
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/null_mask.cuh>
 #include <cudf/reduction/detail/segmented_reduction.cuh>
@@ -26,29 +27,32 @@ namespace detail {
 /**
  * @brief Multi-step reduction for operations such as mean, variance, and standard deviation.
  *
- * @tparam InputType  the input column data-type
- * @tparam ResultType the output data-type
- * @tparam Op         the compound operator derived from `cudf::reduction::op::compound_op`
+ * @tparam Aggregation The aggregation of `cudf::detail::algebra`. The `value_type` of its
+ *                     leaf is the input column data-type, and its `result_type` the output
+ *                     data-type.
  *
  * @param col Input column view
  * @param offsets Indices identifying segments
  * @param null_handling Indicates if null elements should be included in the reduction
- * @param ddof Delta degrees of freedom used for standard deviation and variance.
- *             The divisor used is N - ddof, where N represents the number of elements.
+ * @param aggregation The aggregation
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned scalar's device memory
  * @return Segmented reduce result
  */
-template <typename InputType, typename ResultType, typename Op>
+template <algebra::aggregation Aggregation>
 std::unique_ptr<column> compound_segmented_reduction(column_view const& col,
                                                      device_span<size_type const> offsets,
                                                      null_policy null_handling,
-                                                     size_type ddof,
+                                                     Aggregation const& aggregation,
                                                      cuda::stream_ref stream,
                                                      cudf::memory_resources mr)
 {
+  using Leaf       = algebra::single_leaf_t<Aggregation>;
+  using InputType  = typename Leaf::value_type;
+  using ResultType = algebra::result_t<Aggregation>;
+
   auto d_col              = cudf::column_device_view::create(col, stream);
-  auto compound_op        = Op{};
+  auto const leaf         = Leaf{};
   auto const num_segments = offsets.size() - 1;
 
   auto result = make_fixed_width_column(
@@ -66,26 +70,23 @@ std::unique_ptr<column> compound_segmented_reduction(column_view const& col,
 
   // Run segmented reduction
   if (col.has_nulls()) {
-    auto nrt = compound_op.template get_null_replacing_element_transformer<ResultType>();
-    auto itr = cuda::transform_iterator(d_col->pair_begin<InputType, true>(), nrt);
+    auto itr =
+      cuda::transform_iterator(d_col->pair_begin<InputType, true>(), algebra::lift_fn<Leaf>{leaf});
     cudf::reduction::detail::segmented_reduce(itr,
                                               offsets.begin(),
                                               offsets.end(),
                                               out_itr,
-                                              compound_op,
-                                              ddof,
+                                              aggregation,
                                               counts.data(),
                                               stream,
                                               cudf::get_current_device_resource_ref());
   } else {
-    auto et  = compound_op.template get_element_transformer<ResultType>();
-    auto itr = cuda::transform_iterator(d_col->begin<InputType>(), et);
+    auto itr = cuda::transform_iterator(d_col->begin<InputType>(), algebra::lift_fn<Leaf>{leaf});
     cudf::reduction::detail::segmented_reduce(itr,
                                               offsets.begin(),
                                               offsets.end(),
                                               out_itr,
-                                              compound_op,
-                                              ddof,
+                                              aggregation,
                                               counts.data(),
                                               stream,
                                               cudf::get_current_device_resource_ref());
@@ -98,7 +99,7 @@ std::unique_ptr<column> compound_segmented_reduction(column_view const& col,
   return result;
 };
 
-template <typename ElementType, typename Op>
+template <typename ElementType, aggregation::Kind K>
 struct compound_float_output_dispatcher {
  private:
   template <typename ResultType>
@@ -117,8 +118,13 @@ struct compound_float_output_dispatcher {
                                      cudf::memory_resources mr)
     requires(is_supported_v<ResultType>())
   {
-    return compound_segmented_reduction<ElementType, ResultType, Op>(
-      col, offsets, null_handling, ddof, stream, mr);
+    using Aggregation = algebra::algebra_for_t<K, ElementType, ResultType>;
+    if constexpr (requires { Aggregation{ddof}; }) {
+      return compound_segmented_reduction(
+        col, offsets, null_handling, Aggregation{ddof}, stream, mr);
+    } else {
+      return compound_segmented_reduction(col, offsets, null_handling, Aggregation{}, stream, mr);
+    }
   }
 
   template <typename ResultType>
@@ -134,7 +140,7 @@ struct compound_float_output_dispatcher {
   }
 };
 
-template <typename Op>
+template <aggregation::Kind K>
 struct compound_segmented_dispatcher {
  private:
   template <typename ElementType>
@@ -155,7 +161,7 @@ struct compound_segmented_dispatcher {
     requires(is_supported_v<ElementType>())
   {
     return cudf::type_dispatcher(output_dtype,
-                                 compound_float_output_dispatcher<ElementType, Op>(),
+                                 compound_float_output_dispatcher<ElementType, K>(),
                                  col,
                                  offsets,
                                  null_handling,

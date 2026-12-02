@@ -6,9 +6,10 @@
 #include "reductions/nested_types_extrema_utils.cuh"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/iterator.cuh>
-#include <cudf/detail/utilities/device_operators.cuh>
+#include <cudf/structs/detail/scan.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -25,9 +26,31 @@ namespace structs {
 namespace detail {
 namespace {
 
+/**
+ * @brief Whether the struct at a row replaces the one at an earlier row as the minimum, or
+ * as the maximum, of a scan. Of two structs that compare equal, the minimum keeps the
+ * later row and the maximum the earlier one.
+ *
+ * Null structs are ordered by the comparator: after every other struct for the minimum and
+ * before for the maximum, so that they are never selected over a valid row.
+ */
+template <aggregation::Kind K, typename Less>
+struct struct_precedes_fn {
+  Less less;
+
+  // This function is explicitly prevented from inlining, because it calls to
+  // `Less::operator()` which is inlined and very heavy-weight. Inlining this would result
+  // in huge code and significantly compile time when instantiated and used with
+  // `thrust::inclusive_scan`.
+  __attribute__((noinline)) __device__ bool operator()(size_type later, size_type earlier) const
+  {
+    return K == aggregation::MIN ? !less(earlier, later) : less(earlier, later);
+  }
+};
+
 }  // namespace
 
-template <typename Op>
+template <aggregation::Kind K>
 std::unique_ptr<column> scan_inclusive(column_view const& input,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
@@ -36,13 +59,20 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
   cuda::device_buffer<size_type> gather_map(
     stream, cudf::get_current_device_resource_ref(), input.size(), cuda::no_init);
   cudf::memory_resources mrs(mr);
-  auto const binop_generator = cudf::reduction::detail::arg_minmax_binop_generator::create<Op>(
+  auto const comparator = cudf::reduction::detail::arg_minmax_binop_generator::create<K>(
     input, stream, mrs.as_temporary());
+
+  // The state of the scan is the row index of the minimum (or maximum) struct so far
+  using Precedes  = struct_precedes_fn<K, decltype(comparator.less())>;
+  using Leaf      = cudf::detail::algebra::arg_extremum<Precedes>;
+  auto const leaf = Leaf{input.size(), Precedes{comparator.less()}};
+  auto const rows = cuda::transform_iterator(cuda::counting_iterator<size_type>{0},
+                                             cudf::detail::algebra::lift_fn<Leaf>{leaf});
   thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                         cuda::counting_iterator<size_type>{0},
-                         cuda::counting_iterator<size_type>{input.size()},
+                         rows,
+                         rows + input.size(),
                          gather_map.begin(),
-                         binop_generator.binop());
+                         cudf::detail::algebra::combine_fn<Leaf>{leaf});
 
   // Gather the children columns of the input column. Must use `get_sliced_child` to properly
   // handle input in case it is a sliced view.
@@ -73,13 +103,13 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
                              mr);
 }
 
-template std::unique_ptr<column> scan_inclusive<DeviceMin>(column_view const& input_view,
-                                                           cuda::stream_ref stream,
-                                                           cudf::memory_resources mr);
+template std::unique_ptr<column> scan_inclusive<aggregation::MIN>(column_view const& input_view,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr);
 
-template std::unique_ptr<column> scan_inclusive<DeviceMax>(column_view const& input_view,
-                                                           cuda::stream_ref stream,
-                                                           cudf::memory_resources mr);
+template std::unique_ptr<column> scan_inclusive<aggregation::MAX>(column_view const& input_view,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr);
 
 }  // namespace detail
 }  // namespace structs

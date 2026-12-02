@@ -5,10 +5,11 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
-#include <cudf/detail/utilities/device_operators.cuh>
+#include <cudf/strings/detail/scan.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -25,39 +26,32 @@ namespace detail {
 namespace {
 
 /**
- * @brief Min/Max inclusive scan operator
- *
- * This operator will accept index values, check them and then
- * run the `Op` operation on the individual element objects.
- * The returned result is the appropriate index value.
- *
- * This was specifically created to workaround a thrust issue
- * https://github.com/NVIDIA/thrust/issues/1479
- * where invalid values are passed to the operator.
+ * @brief Whether the string at a row replaces the one at an earlier row as the minimum, or
+ * as the maximum, of a scan. Equal strings keep the earlier row.
  */
-template <typename Element, typename Op>
-struct min_max_scan_operator {
-  column_device_view const col;      ///< strings column device view
-  Element const null_replacement{};  ///< value used when element is null
-  bool const has_nulls;              ///< true if col has null elements
+template <aggregation::Kind K>
+struct string_precedes_fn {
+  column_device_view col;  ///< strings column device view
 
-  min_max_scan_operator(column_device_view const& col, bool has_nulls = true)
-    : col{col}, null_replacement{Op::template identity<Element>()}, has_nulls{has_nulls}
+  __device__ inline bool operator()(size_type later, size_type earlier) const
   {
-    // verify validity bitmask is non-null, otherwise, is_null_nocheck() will crash
-    if (has_nulls) CUDF_EXPECTS(col.nullable(), "column with nulls must have a validity bitmask");
+    auto const d_later   = col.element<string_view>(later);
+    auto const d_earlier = col.element<string_view>(earlier);
+    return K == aggregation::MIN ? d_later < d_earlier : d_earlier < d_later;
   }
+};
 
-  __device__ inline size_type operator()(size_type lhs, size_type rhs) const
+/**
+ * @brief A row index of a strings column and whether the row is valid: what an index leaf
+ * lifts.
+ */
+struct row_and_validity_fn {
+  column_device_view col;
+  bool has_nulls;
+
+  __device__ inline cudf::detail::value_and_validity<size_type> operator()(size_type row) const
   {
-    // thrust::inclusive_scan may pass us garbage values so we need to protect ourselves;
-    // in these cases the return value does not matter since the result is not used
-    if (lhs < 0 || rhs < 0 || lhs >= col.size() || rhs >= col.size()) return 0;
-    Element d_lhs =
-      has_nulls && col.is_null_nocheck(lhs) ? null_replacement : col.element<Element>(lhs);
-    Element d_rhs =
-      has_nulls && col.is_null_nocheck(rhs) ? null_replacement : col.element<Element>(rhs);
-    return Op{}(d_lhs, d_rhs) == d_lhs ? lhs : rhs;
+    return {row, !(has_nulls && col.is_null_nocheck(row))};
   }
 };
 
@@ -68,7 +62,7 @@ struct null_iterator {
 
 }  // namespace
 
-template <typename Op>
+template <aggregation::Kind K>
 std::unique_ptr<column> scan_inclusive(column_view const& input,
                                        bitmask_type const* mask,
                                        cuda::stream_ref stream,
@@ -76,14 +70,26 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
 {
   auto d_input = column_device_view::create(input, stream);
 
+  // verify validity bitmask is non-null, otherwise, is_null_nocheck() will crash
+  if (input.has_nulls()) {
+    CUDF_EXPECTS(input.nullable(), "column with nulls must have a validity bitmask");
+  }
+
+  // The state of the scan is the row index of the minimum (or maximum) string so far
+  using Leaf      = cudf::detail::algebra::arg_extremum<string_precedes_fn<K>>;
+  auto const leaf = Leaf{input.size(), string_precedes_fn<K>{*d_input}};
+  auto const rows = cuda::transform_iterator(cudf::detail::make_counting_transform_iterator(
+                                               0, row_and_validity_fn{*d_input, input.has_nulls()}),
+                                             cudf::detail::algebra::lift_fn<Leaf>{leaf});
+
   // build indices of the scan operation results
   cuda::device_buffer<size_type> result_map(
     stream, cudf::get_current_device_resource_ref(), input.size(), cuda::no_init);
   thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                         cuda::counting_iterator<size_type>{0},
-                         cuda::counting_iterator<size_type>{input.size()},
+                         rows,
+                         rows + input.size(),
                          result_map.begin(),
-                         min_max_scan_operator<cudf::string_view, Op>{*d_input, input.has_nulls()});
+                         cudf::detail::algebra::combine_fn<Leaf>{leaf});
 
   if (input.has_nulls()) {
     // fill the null rows with out-of-bounds values so gather records them as null;
@@ -108,15 +114,15 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
   return std::move(result_table->release().front());
 }
 
-template std::unique_ptr<column> scan_inclusive<DeviceMin>(column_view const& input,
-                                                           bitmask_type const* mask,
-                                                           cuda::stream_ref stream,
-                                                           cudf::memory_resources mr);
+template std::unique_ptr<column> scan_inclusive<aggregation::MIN>(column_view const& input,
+                                                                  bitmask_type const* mask,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr);
 
-template std::unique_ptr<column> scan_inclusive<DeviceMax>(column_view const& input,
-                                                           bitmask_type const* mask,
-                                                           cuda::stream_ref stream,
-                                                           cudf::memory_resources mr);
+template std::unique_ptr<column> scan_inclusive<aggregation::MAX>(column_view const& input,
+                                                                  bitmask_type const* mask,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr);
 
 }  // namespace detail
 }  // namespace strings

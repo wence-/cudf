@@ -25,7 +25,7 @@ std::unique_ptr<cudf::scalar> max(column_view const& col,
     cudf::is_dictionary(col.type()) ? cudf::dictionary_column_view(col).keys().type() : col.type();
   CUDF_EXPECTS(input_type == output_dtype, "max() operation requires matching output type");
 
-  using reducer = simple::detail::same_element_type_dispatcher<op::max>;
+  using reducer = simple::detail::same_element_type_dispatcher<aggregation::MAX>;
   return cudf::type_dispatcher(input_type, reducer{}, col, init, stream, mr);
 }
 

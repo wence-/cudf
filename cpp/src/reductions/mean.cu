@@ -23,7 +23,7 @@ std::unique_ptr<cudf::scalar> mean(column_view const& col,
   auto col_type =
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
 
-  using reducer = compound::detail::element_type_dispatcher<op::mean>;
+  using reducer = compound::detail::element_type_dispatcher<aggregation::MEAN>;
   return cudf::type_dispatcher(
     col_type, reducer(), col, output_dtype, /* ddof is not used for mean*/ 1, stream, mr);
 }

@@ -22,7 +22,7 @@ std::unique_ptr<cudf::scalar> min(column_view const& col,
     cudf::is_dictionary(col.type()) ? cudf::dictionary_column_view(col).keys().type() : col.type();
   CUDF_EXPECTS(input_type == output_dtype, "min() operation requires matching output type");
 
-  using reducer = simple::detail::same_element_type_dispatcher<op::min>;
+  using reducer = simple::detail::same_element_type_dispatcher<aggregation::MIN>;
   return cudf::type_dispatcher(input_type, reducer{}, col, init, stream, mr);
 }
 }  // namespace detail

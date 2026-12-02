@@ -23,7 +23,7 @@ std::unique_ptr<cudf::scalar> product(column_view const& col,
 {
   return cudf::type_dispatcher(
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type(),
-    simple::detail::element_type_dispatcher<op::product>{},
+    simple::detail::element_type_dispatcher<aggregation::PRODUCT>{},
     col,
     output_dtype,
     init,

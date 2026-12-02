@@ -21,7 +21,7 @@ std::unique_ptr<cudf::column> segmented_sum_of_squares(column_view const& col,
                                                        cuda::stream_ref stream,
                                                        cudf::memory_resources mr)
 {
-  using reducer = simple::detail::column_type_dispatcher<op::sum_of_squares>;
+  using reducer = simple::detail::column_type_dispatcher<aggregation::SUM_OF_SQUARES>;
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, output_dtype, null_handling, std::nullopt, stream, mr);
 }

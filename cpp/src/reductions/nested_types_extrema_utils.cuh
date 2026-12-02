@@ -9,7 +9,6 @@
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/device_operators.cuh>
-#include <cudf/reduction/detail/reduction_operators.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -153,18 +152,6 @@ class arg_minmax_binop_generator {
    * @return The binary operator for ARGMIN/ARGMAX
    */
   auto binop() const { return row_arg_minmax_fn(input_tview.num_rows(), less(), is_min_op); }
-
-  template <typename BinOp>
-  static auto create(column_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
-  {
-    CUDF_EXPECTS(cudf::is_nested(input.type()),
-                 "This utility class is designed exclusively for nested input types.");
-    return arg_minmax_binop_generator(input,
-                                      std::is_same_v<BinOp, cudf::reduction::detail::op::min> ||
-                                        std::is_same_v<BinOp, cudf::DeviceMin>,
-                                      stream,
-                                      mr);
-  }
 
   template <cudf::aggregation::Kind K>
   static auto create(column_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)

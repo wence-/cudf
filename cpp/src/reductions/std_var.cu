@@ -16,7 +16,7 @@ namespace reduction {
 namespace detail {
 
 // variance is intentionally co-located with standard_deviation in this translation unit. Both
-// reductions use the same var_std intermediate and CUB reduction shape; keeping them together
+// reductions use the same `moments` leaf and CUB reduction shape; keeping them together
 // avoids emitting duplicate device kernel instantiations.
 std::unique_ptr<cudf::scalar> standard_deviation(column_view const& col,
                                                  cudf::data_type const output_dtype,
@@ -24,7 +24,7 @@ std::unique_ptr<cudf::scalar> standard_deviation(column_view const& col,
                                                  cuda::stream_ref stream,
                                                  cudf::memory_resources mr)
 {
-  using reducer = compound::detail::element_type_dispatcher<op::standard_deviation>;
+  using reducer = compound::detail::element_type_dispatcher<aggregation::STD>;
   auto col_type =
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
   return cudf::type_dispatcher(col_type, reducer(), col, output_dtype, ddof, stream, mr);
@@ -36,7 +36,7 @@ std::unique_ptr<cudf::scalar> variance(column_view const& col,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
-  using reducer = compound::detail::element_type_dispatcher<op::variance>;
+  using reducer = compound::detail::element_type_dispatcher<aggregation::VARIANCE>;
   auto col_type =
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
   return cudf::type_dispatcher(col_type, reducer(), col, output_dtype, ddof, stream, mr);

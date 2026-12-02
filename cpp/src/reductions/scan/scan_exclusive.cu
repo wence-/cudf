@@ -18,6 +18,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/functional>
+#include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/scan.h>
 
@@ -28,9 +29,9 @@ namespace {
 /**
  * @brief Dispatcher for running a scan operation on an input column
  *
- * @tparam Op device binary operator (e.g. min, max, sum)
+ * @tparam K The aggregation kind (e.g. MIN, MAX, SUM)
  */
-template <typename Op>
+template <aggregation::Kind K>
 struct scan_dispatcher {
  public:
   /**
@@ -53,19 +54,38 @@ struct scan_dispatcher {
       detail::allocate_like(input, input.size(), mask_allocation_policy::NEVER, stream, mr);
     mutable_column_view output = output_column->mutable_view();
 
-    auto d_input  = column_device_view::create(input, stream);
-    auto identity = Op::template identity<T>();
+    auto d_input = column_device_view::create(input, stream);
 
-    auto begin = make_null_replacement_iterator(*d_input, identity, input.has_nulls());
-
-    // CUB 2.0.0 requires that the binary operator returns the same type as the identity.
-    auto const binary_op = cudf::detail::cast_functor<T>(Op{});
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                           begin,
-                           begin + input.size(),
-                           output.data<T>(),
-                           identity,
-                           binary_op);
+    if constexpr (K == aggregation::COUNT_VALID) {
+      // TODO: This is not a count. `DeviceCount` is not associative (it returns its second
+      // argument plus one), so what this scan returns is not well defined. It is what an
+      // exclusive scan of a count has always done, kept until it is fixed in its own change.
+      auto identity = DeviceCount::identity<T>();
+      auto begin    = make_null_replacement_iterator(*d_input, identity, input.has_nulls());
+      // CUB 2.0.0 requires that the binary operator returns the same type as the identity.
+      auto const binary_op = cudf::detail::cast_functor<T>(DeviceCount{});
+      thrust::exclusive_scan(
+        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        begin,
+        begin + input.size(),
+        output.data<T>(),
+        identity,
+        binary_op);
+    } else {
+      // A scan accumulates in the type of its input, and its output is the states of the leaf.
+      using Leaf      = algebra::algebra_for_t<K, T, T>;
+      auto const leaf = Leaf{};
+      auto const begin =
+        cuda::transform_iterator(d_input->optional_begin<T>(nullate::DYNAMIC{input.has_nulls()}),
+                                 algebra::lift_fn<Leaf>{leaf});
+      thrust::exclusive_scan(
+        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        begin,
+        begin + input.size(),
+        output.data<T>(),
+        leaf.identity(),
+        algebra::combine_fn<Leaf>{leaf});
+    }
 
     CUDF_CHECK_CUDA(stream.get());
     return output_column;

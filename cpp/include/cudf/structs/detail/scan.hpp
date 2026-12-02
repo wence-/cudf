@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -17,14 +18,14 @@ namespace structs::detail {
  *
  * Called by cudf::scan() with only min and max aggregates.
  *
- * @tparam Op Either DeviceMin or DeviceMax operations
+ * @tparam K Either `aggregation::MIN` or `aggregation::MAX`
  *
  * @param input Input column
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New struct column
  */
-template <typename Op>
+template <aggregation::Kind K>
 std::unique_ptr<column> scan_inclusive(column_view const& input,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr);

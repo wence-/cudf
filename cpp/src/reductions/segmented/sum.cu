@@ -21,7 +21,7 @@ std::unique_ptr<cudf::column> segmented_sum(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  using reducer = simple::detail::column_type_dispatcher<op::sum>;
+  using reducer = simple::detail::column_type_dispatcher<aggregation::SUM>;
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, output_dtype, null_handling, init, stream, mr);
 }

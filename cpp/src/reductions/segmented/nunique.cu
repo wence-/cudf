@@ -81,13 +81,13 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
                                           mr);
 
   // Sum the unique identifiers within each segment
-  auto add_op = op::sum{};
+  auto const add = algebra::sum<size_type, size_type>{};
   cudf::reduction::detail::segmented_reduce(identifiers.begin(),
                                             offsets.begin(),
                                             offsets.end(),
                                             result->mutable_view().data<size_type>(),
-                                            add_op.get_binary_op(),
-                                            0,
+                                            add,
+                                            add.identity(),
                                             stream,
                                             cudf::get_current_device_resource_ref());
 

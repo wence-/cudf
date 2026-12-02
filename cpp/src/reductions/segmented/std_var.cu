@@ -15,7 +15,7 @@ namespace reduction {
 namespace detail {
 
 // segmented_variance is intentionally co-located with segmented_standard_deviation in this
-// translation unit. Both reductions use the same var_std intermediate and segmented CUB reduction
+// translation unit. Both reductions use the same `moments` leaf and segmented CUB reduction
 // shape; keeping them together avoids emitting duplicate device kernel instantiations.
 std::unique_ptr<cudf::column> segmented_standard_deviation(column_view const& col,
                                                            device_span<size_type const> offsets,
@@ -25,7 +25,7 @@ std::unique_ptr<cudf::column> segmented_standard_deviation(column_view const& co
                                                            cuda::stream_ref stream,
                                                            cudf::memory_resources mr)
 {
-  using reducer = compound::detail::compound_segmented_dispatcher<op::standard_deviation>;
+  using reducer = compound::detail::compound_segmented_dispatcher<aggregation::STD>;
   return cudf::type_dispatcher(
     col.type(), reducer(), col, offsets, output_dtype, null_handling, ddof, stream, mr);
 }
@@ -38,7 +38,7 @@ std::unique_ptr<cudf::column> segmented_variance(column_view const& col,
                                                  cuda::stream_ref stream,
                                                  cudf::memory_resources mr)
 {
-  using reducer = compound::detail::compound_segmented_dispatcher<op::variance>;
+  using reducer = compound::detail::compound_segmented_dispatcher<aggregation::VARIANCE>;
   return cudf::type_dispatcher(
     col.type(), reducer(), col, offsets, output_dtype, null_handling, ddof, stream, mr);
 }

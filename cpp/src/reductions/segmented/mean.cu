@@ -21,7 +21,7 @@ std::unique_ptr<cudf::column> segmented_mean(column_view const& col,
                                              cuda::stream_ref stream,
                                              cudf::memory_resources mr)
 {
-  using reducer            = compound::detail::compound_segmented_dispatcher<op::mean>;
+  using reducer            = compound::detail::compound_segmented_dispatcher<aggregation::MEAN>;
   constexpr size_type ddof = 1;  // ddof for mean calculation
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, output_dtype, null_handling, ddof, stream, mr);

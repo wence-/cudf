@@ -65,7 +65,7 @@ std::unique_ptr<cudf::column> segmented_min(
 {
   CUDF_EXPECTS(col.type() == output_dtype,
                "segmented_min() operation requires matching output type");
-  using reducer = simple::detail::same_column_type_dispatcher<op::min>;
+  using reducer = simple::detail::same_column_type_dispatcher<aggregation::MIN>;
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, null_handling, init, stream, mr);
 }

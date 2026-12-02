@@ -12,14 +12,34 @@ namespace cudf::reduction::detail {
 namespace {
 
 /**
- * @brief A map from cudf::type_id to cudf type that excludes non-integral types.
- *
- * This is needed because `same_element_type_dispatcher` executes the same code path for all
- * non-dictionary non-nested non-fixed-point types.
+ * @brief Call reduce with the bitwise leaf and return a scalar of type matching the input column.
  */
-template <type_id t>
-struct dispatch_void_if_non_integral {
-  using type = std::conditional_t<cuda::std::is_integral_v<id_to_type<t>>, id_to_type<t>, void>;
+struct bitwise_dispatcher {
+  template <typename ElementType>
+    requires algebra::supported<aggregation::BITWISE_AGG, ElementType, ElementType>
+  std::unique_ptr<scalar> operator()(column_view const& col,
+                                     bitwise_op bit_op,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr) const
+  {
+    if (!cudf::is_dictionary(col.type())) {
+      using Leaf = algebra::algebra_for_t<aggregation::BITWISE_AGG, ElementType, ElementType>;
+      return simple::detail::simple_reduction(col, std::nullopt, Leaf{bit_op}, stream, mr);
+    }
+    // TODO: This is not a bitwise reduction: a dictionary column gets the maximum of its
+    // values, whichever the operation. It is what this function has always returned
+    // (through the min/max path for dictionaries), kept until it is fixed in its own change.
+    return std::move(cudf::reduction::detail::minmax(col, stream, mr).second);
+  }
+
+  template <typename ElementType>
+  std::unique_ptr<scalar> operator()(column_view const&,
+                                     bitwise_op,
+                                     cuda::stream_ref,
+                                     cudf::memory_resources) const
+  {
+    CUDF_FAIL("Reduction operator not supported for this type");
+  }
 };
 
 }  // namespace
@@ -31,26 +51,8 @@ std::unique_ptr<scalar> bitwise_reduction(bitwise_op bit_op,
 {
   auto const dtype =
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
-  auto const do_reduction = [&](auto const op) {
-    return cudf::type_dispatcher<dispatch_void_if_non_integral>(
-      dtype, op, col, std::nullopt, stream, mr);
-  };
 
-  switch (bit_op) {
-    case bitwise_op::AND: {
-      auto const op = simple::detail::same_element_type_dispatcher<op::bit_and>{};
-      return do_reduction(op);
-    }
-    case bitwise_op::OR: {
-      auto const op = simple::detail::same_element_type_dispatcher<op::bit_or>{};
-      return do_reduction(op);
-    }
-    case bitwise_op::XOR: {
-      auto const op = simple::detail::same_element_type_dispatcher<op::bit_xor>{};
-      return do_reduction(op);
-    }
-    default: CUDF_UNREACHABLE("Unsupported bitwise operation");
-  }
+  return cudf::type_dispatcher(dtype, bitwise_dispatcher{}, col, bit_op, stream, mr);
 }
 
 }  // namespace cudf::reduction::detail

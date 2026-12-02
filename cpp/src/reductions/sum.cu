@@ -23,7 +23,7 @@ std::unique_ptr<cudf::scalar> sum(column_view const& col,
 {
   return cudf::type_dispatcher(
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type(),
-    simple::detail::element_type_dispatcher<op::sum>{},
+    simple::detail::element_type_dispatcher<aggregation::SUM>{},
     col,
     output_dtype,
     init,

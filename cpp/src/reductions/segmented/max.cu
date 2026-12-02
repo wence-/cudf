@@ -23,7 +23,7 @@ std::unique_ptr<cudf::column> segmented_max(
 {
   CUDF_EXPECTS(col.type() == output_dtype,
                "segmented_max() operation requires matching output type");
-  using reducer = simple::detail::same_column_type_dispatcher<op::max>;
+  using reducer = simple::detail::same_column_type_dispatcher<aggregation::MAX>;
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, null_handling, init, stream, mr);
 }

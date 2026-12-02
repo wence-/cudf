@@ -22,7 +22,7 @@ std::unique_ptr<cudf::scalar> sum_of_squares(column_view const& col,
 {
   return cudf::type_dispatcher(
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type(),
-    simple::detail::element_type_dispatcher<op::sum_of_squares>{},
+    simple::detail::element_type_dispatcher<aggregation::SUM_OF_SQUARES>{},
     col,
     output_dtype,
     std::nullopt,

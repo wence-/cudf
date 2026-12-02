@@ -8,6 +8,7 @@
 #include "nested_types_extrema_utils.cuh"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/dictionary/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
@@ -84,11 +85,8 @@ class arg_minmax_dispatcher {
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr) const
   {
-    using Op = std::conditional_t<K == aggregation::ARGMIN,
-                                  reduction::detail::op::min,
-                                  reduction::detail::op::max>;
     auto const binop_generator =
-      reduction::detail::arg_minmax_binop_generator::create<Op>(input, stream, mr);
+      reduction::detail::arg_minmax_binop_generator::create<K>(input, stream, mr);
     return find_extremum_idx(cuda::counting_iterator<cudf::size_type>{0},
                              input.size(),
                              stream,
@@ -125,30 +123,28 @@ class arg_minmax_dispatcher {
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr) const
   {
-    using Op = std::conditional_t<K == aggregation::ARGMIN,
-                                  reduction::detail::op::min,
-                                  reduction::detail::op::max>;
+    // Null elements lift to the identity of MIN (ARGMIN) or MAX (ARGMAX).
+    using Leaf      = std::conditional_t<K == aggregation::ARGMIN,
+                                         cudf::detail::algebra::min<ElementType, ElementType>,
+                                         cudf::detail::algebra::max<ElementType, ElementType>>;
+    auto const lift = cudf::detail::algebra::lift_fn<Leaf>{};
     // Dictionary keys are not guaranteed to be sorted, so the index of the min/max index does
     // not identify the min/max key. Read `keys[indices[i]]` directly per row via a lazy
     // iterator instead of decoding (and copying) the whole column.
     if (is_dictionary(input.type())) {
       auto const d_dict = column_device_view::create(input, stream, mr.get_temporary_mr());
       if (input.has_nulls()) {
-        auto const transformer =
-          Op{}.template get_null_replacing_element_transformer<ElementType>();
         auto const p =
           cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(*d_dict, true);
-        auto const it = cuda::transform_iterator(p, transformer);
+        auto const it = cuda::transform_iterator(p, lift);
         return find_extremum_idx(it, input.size(), stream, mr);
       }
       auto const it = cudf::dictionary::detail::make_dictionary_iterator<ElementType>(*d_dict);
       return find_extremum_idx(it, input.size(), stream, mr);
     }
     if (input.has_nulls()) {
-      auto const d_input     = column_device_view::create(input, stream, mr.get_temporary_mr());
-      auto const transformer = Op{}.template get_null_replacing_element_transformer<ElementType>();
-      auto const it =
-        cuda::transform_iterator(d_input->pair_begin<ElementType, true>(), transformer);
+      auto const d_input = column_device_view::create(input, stream, mr.get_temporary_mr());
+      auto const it      = cuda::transform_iterator(d_input->pair_begin<ElementType, true>(), lift);
       return find_extremum_idx(it, input.size(), stream, mr);
     } else {
       return find_extremum_idx(input.begin<ElementType>(), input.size(), stream, mr);

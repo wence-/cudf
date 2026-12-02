@@ -49,10 +49,10 @@ struct any_fn {
   {
     auto const d_dict = cudf::column_device_view::create(input, stream);
     auto const iter   = [&] {
-      auto null_iter = op::max{}.template get_null_replacing_element_transformer<bool>();
+      using Leaf = algebra::algebra_for_t<aggregation::ANY, T, bool>;
       auto pair_iter =
         cudf::dictionary::detail::make_dictionary_pair_iterator<T>(*d_dict, input.has_nulls());
-      return cuda::transform_iterator(pair_iter, null_iter);
+      return cuda::transform_iterator(pair_iter, algebra::lift_fn<Leaf>{});
     }();
     auto d_result =
       cudf::detail::device_scalar<int32_t>(0, stream, cudf::get_current_device_resource_ref());
@@ -84,7 +84,7 @@ std::unique_ptr<cudf::scalar> any(column_view const& col,
     return cudf::type_dispatcher(
       dictionary_column_view(col).keys().type(), detail::any_fn{}, col, stream, mr);
   }
-  using reducer = simple::detail::bool_result_element_dispatcher<op::max>;
+  using reducer = simple::detail::bool_result_element_dispatcher<aggregation::ANY>;
   // dispatch for non-dictionary types
   return cudf::type_dispatcher(col.type(), reducer{}, col, init, stream, mr);
 }

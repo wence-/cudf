@@ -7,7 +7,6 @@
 
 #include <cudf/dictionary/detail/iterator.cuh>
 #include <cudf/reduction/detail/reduction.cuh>
-#include <cudf/reduction/detail/reduction_operators.cuh>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -27,64 +26,58 @@ namespace detail {
 /**
  * @brief Multi-step reduction for operations such as mean, variance, and standard deviation.
  *
- * @tparam ElementType  the input column data-type
- * @tparam ResultType   the output data-type
- * @tparam Op           the compound operator derived from `cudf::reduction::op::compound_op`
+ * @tparam Aggregation The aggregation of `cudf::detail::algebra`. The `value_type` of its
+ *                     leaf is the input column data-type, and its `result_type` the output
+ *                     data-type.
  *
  * @param col input column view
  * @param output_dtype data type of return type and typecast elements of input column
- * @param ddof Delta degrees of freedom used for standard deviation and variance. The divisor used
- * is N - ddof, where N represents the number of elements.
+ * @param aggregation the aggregation
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned scalar's device memory
  * @return Output scalar in device memory
  */
-template <typename ElementType, typename ResultType, typename Op>
+template <algebra::aggregation Aggregation>
 std::unique_ptr<scalar> compound_reduction(column_view const& col,
                                            data_type const output_dtype,
-                                           size_type ddof,
+                                           Aggregation const& aggregation,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
+  using Leaf        = algebra::single_leaf_t<Aggregation>;
+  using ElementType = typename Leaf::value_type;
+
   auto const valid_count = col.size() - col.null_count();
 
-  // All null input produces all null output
-  if (valid_count == 0 ||
-      // Only care about ddof for standard deviation and variance right now
-      valid_count <= ddof && (std::is_same_v<Op, cudf::reduction::detail::op::standard_deviation> ||
-                              std::is_same_v<Op, cudf::reduction::detail::op::variance>)) {
+  // All null input produces all null output, as do too few valid elements for the aggregation
+  if (not algebra::is_valid(aggregation, valid_count)) {
     auto result = cudf::make_fixed_width_scalar(output_dtype, stream, mr);
     result->set_valid_async(false, stream);
     return result;
   }
   // reduction by iterator
-  auto dcol = cudf::column_device_view::create(col, stream);
-  Op compound_op{};
+  auto dcol       = cudf::column_device_view::create(col, stream);
+  auto const leaf = Leaf{};
 
   if (!cudf::is_dictionary(col.type())) {
     if (col.has_nulls()) {
-      auto it = cuda::transform_iterator(
-        dcol->pair_begin<ElementType, true>(),
-        compound_op.template get_null_replacing_element_transformer<ResultType>());
-      return cudf::reduction::detail::reduce<Op, decltype(it), ResultType>(
-        it, col.size(), compound_op, valid_count, ddof, stream, mr);
+      auto it = cuda::transform_iterator(dcol->pair_begin<ElementType, true>(),
+                                         algebra::lift_fn<Leaf>{leaf});
+      return cudf::reduction::detail::reduce(it, col.size(), aggregation, valid_count, stream, mr);
     } else {
-      auto it = cuda::transform_iterator(
-        dcol->begin<ElementType>(), compound_op.template get_element_transformer<ResultType>());
-      return cudf::reduction::detail::reduce<Op, decltype(it), ResultType>(
-        it, col.size(), compound_op, valid_count, ddof, stream, mr);
+      auto it = cuda::transform_iterator(dcol->begin<ElementType>(), algebra::lift_fn<Leaf>{leaf});
+      return cudf::reduction::detail::reduce(it, col.size(), aggregation, valid_count, stream, mr);
     }
   } else {
     auto it = cuda::transform_iterator(
       cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(*dcol, col.has_nulls()),
-      compound_op.template get_null_replacing_element_transformer<ResultType>());
-    return cudf::reduction::detail::reduce<Op, decltype(it), ResultType>(
-      it, col.size(), compound_op, valid_count, ddof, stream, mr);
+      algebra::lift_fn<Leaf>{leaf});
+    return cudf::reduction::detail::reduce(it, col.size(), aggregation, valid_count, stream, mr);
   }
 };
 
 // @brief result type dispatcher for compound reduction (a.k.a. mean, var, std)
-template <typename ElementType, typename Op>
+template <typename ElementType, aggregation::Kind K>
 struct result_type_dispatcher {
  private:
   template <typename ResultType>
@@ -104,7 +97,12 @@ struct result_type_dispatcher {
                                      cudf::memory_resources mr)
     requires(is_supported_v<ResultType>())
   {
-    return compound_reduction<ElementType, ResultType, Op>(col, output_dtype, ddof, stream, mr);
+    using Aggregation = algebra::algebra_for_t<K, ElementType, ResultType>;
+    if constexpr (requires { Aggregation{ddof}; }) {
+      return compound_reduction(col, output_dtype, Aggregation{ddof}, stream, mr);
+    } else {
+      return compound_reduction(col, output_dtype, Aggregation{}, stream, mr);
+    }
   }
 
   template <typename ResultType>
@@ -120,7 +118,7 @@ struct result_type_dispatcher {
 };
 
 // @brief input column element dispatcher for compound reduction (a.k.a. mean, var, std)
-template <typename Op>
+template <aggregation::Kind K>
 struct element_type_dispatcher {
  private:
   // return true if ElementType is arithmetic type
@@ -141,7 +139,7 @@ struct element_type_dispatcher {
   {
     CUDF_EXPECTS(ddof >= 0, "ddof must be non-negative", std::domain_error);
     return cudf::type_dispatcher(
-      output_dtype, result_type_dispatcher<ElementType, Op>(), col, output_dtype, ddof, stream, mr);
+      output_dtype, result_type_dispatcher<ElementType, K>(), col, output_dtype, ddof, stream, mr);
   }
 
   template <typename ElementType>

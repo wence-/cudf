@@ -5,11 +5,9 @@
 
 #pragma once
 
-#include "reduction_operators.cuh"
-
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/device_scalar.hpp>
-#include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/reduction/detail/reduction_policy.cuh>
 #include <cudf/utilities/concepts.hpp>
@@ -32,150 +30,133 @@
 
 namespace cudf {
 namespace reduction {
+
+namespace algebra = cudf::detail::algebra;
+
 namespace detail {
 
 /**
- * @brief Compute the specified simple reduction over the input range of elements.
+ * @brief Combine a range of states of a leaf into one state.
  *
- * @tparam Op               the reduction operator with device binary operator
- * @tparam InputIterator    the input column iterator
- * @tparam OutputType       the output type of reduction
+ * The reduction folds over a permutation of the input, so the leaf must be commutative.
  *
- * @param d_in      the begin iterator
- * @param num_items the number of items
- * @param op        the reduction operator
- * @param init      Optional initial value of the reduction
- * @param stream    CUDA stream used for device memory operations and kernel launches
- * @param mr        Device memory resource used to allocate the returned scalar's device memory
- * @returns Output scalar in device memory
+ * @tparam Leaf           the leaf of `cudf::detail::algebra` whose states are combined
+ * @tparam InputIterator  the input iterator, yielding lifted states
+ *
+ * @param d_in          the begin iterator
+ * @param num_items     the number of items
+ * @param leaf          the leaf
+ * @param initial_value the state to start from
+ * @param d_result      device pointer to the state to write the result to
+ * @param stream        CUDA stream used for device memory operations and kernel launches
  */
-template <typename Op,
-          typename InputIterator,
-          cudf::concepts::fixed_width OutputType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::simple_op<Op> op,
-                               std::optional<OutputType> init,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
+template <algebra::commutative_monoid Leaf, typename InputIterator>
+void reduce_states(InputIterator d_in,
+                   cudf::size_type num_items,
+                   Leaf const& leaf,
+                   typename Leaf::state_type const& initial_value,
+                   typename Leaf::state_type* d_result,
+                   cuda::stream_ref stream)
 {
-  auto const binary_op     = cudf::detail::cast_functor<OutputType>(op.get_binary_op());
-  auto const initial_value = init.value_or(op.template get_identity<OutputType>());
-  using ScalarType         = cudf::scalar_type_t<OutputType>;
-  auto result              = std::make_unique<ScalarType>(initial_value, true, stream, mr);
-
-  CUDF_CUDA_TRY(cub::DeviceReduce::Reduce(
-    d_in,
-    result->data(),
-    num_items,
-    binary_op,
-    initial_value,
-    cudf::detail::make_env(stream, cudf::get_current_device_resource_ref())));
-  return result;
-}
-
-template <typename Op,
-          typename InputIterator,
-          cudf::concepts::fixed_point OutputType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::simple_op<Op> op,
-                               std::optional<OutputType> init,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
-{
-  CUDF_FAIL(
-    "This function should never be called. fixed_point reduce should always go through the reduce "
-    "for the corresponding device_storage_type_t");
-}
-
-// @brief string_view specialization of simple reduction
-template <typename Op,
-          typename InputIterator,
-          cudf::concepts::string_view OutputType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::simple_op<Op> op,
-                               std::optional<OutputType> init,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
-{
-  auto const binary_op     = cudf::detail::cast_functor<OutputType>(op.get_binary_op());
-  auto const initial_value = init.value_or(op.template get_identity<OutputType>());
-  auto dev_result          = cudf::detail::device_scalar<OutputType>{
-    initial_value, stream, cudf::get_current_device_resource_ref()};
-
-  CUDF_CUDA_TRY(cub::DeviceReduce::Reduce(
-    d_in,
-    dev_result.data(),
-    num_items,
-    binary_op,
-    initial_value,
-    cudf::detail::make_env(stream, cudf::get_current_device_resource_ref())));
-
-  return std::make_unique<cudf::string_scalar>(dev_result.value(stream), true, stream, mr);
-}
-
-/**
- * @brief compute reduction by the compound operator (reduce and transform)
- *
- * The reduction operator must have `intermediate::compute_result()` method.
- * This method performs reduction using binary operator `Op::Op` and transforms the
- * result to `OutputType` using `compute_result()` transform method.
- *
- * @tparam Op               the reduction operator with device binary operator
- * @tparam InputIterator    the input column iterator
- * @tparam OutputType       the output type of reduction
- *
- * @param d_in        the begin iterator
- * @param num_items   the number of items
- * @param op          the reduction operator
- * @param valid_count Number of valid items
- * @param ddof        Delta degrees of freedom used for standard deviation and variance
- * @param stream      CUDA stream used for device memory operations and kernel launches
- * @param mr          Device memory resource used to allocate the returned scalar's device memory
- * @returns Output scalar in device memory
- */
-template <typename Op,
-          typename InputIterator,
-          typename OutputType,
-          typename IntermediateType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::compound_op<Op> op,
-                               cudf::size_type valid_count,
-                               cudf::size_type ddof,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
-{
-  auto const binary_op     = cudf::detail::cast_functor<IntermediateType>(op.get_binary_op());
-  auto const initial_value = op.template get_identity<IntermediateType>();
-
-  cudf::detail::device_scalar<IntermediateType> intermediate_result{
-    initial_value, stream, cudf::get_current_device_resource_ref()};
-
-  auto const env = [&] {
-    if constexpr (std::is_same_v<Op, op::variance> || std::is_same_v<Op, op::standard_deviation>) {
+  using BinaryOp       = algebra::combine_fn<Leaf>;
+  auto const binary_op = BinaryOp{leaf};
+  auto const env       = [&] {
+    if constexpr (requires { Leaf::block_reduce_algorithm; }) {
       return cudf::detail::make_env(
         stream,
         cudf::get_current_device_resource_ref(),
-        cuda::execution::tune(
-          variance_reduce_policy<IntermediateType, std::remove_cv_t<decltype(binary_op)>>{}));
+        cuda::execution::tune(block_reduce_policy<typename Leaf::state_type,
+                                                        BinaryOp,
+                                                        Leaf::block_reduce_algorithm>{}));
     } else {
       return cudf::detail::make_env(stream, cudf::get_current_device_resource_ref());
     }
   }();
-  CUDF_CUDA_TRY(cub::DeviceReduce::Reduce(
-    d_in, intermediate_result.data(), num_items, binary_op, initial_value, env));
+  CUDF_CUDA_TRY(
+    cub::DeviceReduce::Reduce(d_in, d_result, num_items, binary_op, initial_value, env));
+}
 
-  // compute the result value from intermediate value in device
+/**
+ * @brief Reduce the input range of lifted states with an aggregation whose result is the
+ * state of its leaf.
+ *
+ * @tparam Leaf           the leaf of `cudf::detail::algebra` to reduce with
+ * @tparam InputIterator  the input iterator, yielding lifted states
+ *
+ * @param d_in      the begin iterator
+ * @param num_items the number of items
+ * @param leaf      the leaf
+ * @param init      Optional initial state of the reduction
+ * @param stream    CUDA stream used for device memory operations and kernel launches
+ * @param mr        Device memory resource used to allocate the returned scalar's device memory
+ * @returns Output scalar in device memory
+ */
+template <algebra::commutative_monoid Leaf, typename InputIterator>
+  requires algebra::finalizes_to_state<Leaf>
+std::unique_ptr<scalar> reduce(InputIterator d_in,
+                               cudf::size_type num_items,
+                               Leaf const& leaf,
+                               std::optional<typename Leaf::state_type> init,
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
+{
+  using OutputType         = typename Leaf::state_type;
+  auto const initial_value = init.value_or(leaf.identity());
+
+  if constexpr (cudf::concepts::string_view<OutputType>) {
+    auto dev_result = cudf::detail::device_scalar<OutputType>{
+      initial_value, stream, cudf::get_current_device_resource_ref()};
+    reduce_states(d_in, num_items, leaf, initial_value, dev_result.data(), stream);
+    return std::make_unique<cudf::string_scalar>(dev_result.value(stream), true, stream, mr);
+  } else {
+    using ScalarType = cudf::scalar_type_t<OutputType>;
+    auto result      = std::make_unique<ScalarType>(initial_value, true, stream, mr);
+    reduce_states(d_in, num_items, leaf, initial_value, result->data(), stream);
+    return result;
+  }
+}
+
+/**
+ * @brief Reduce the input range of lifted states with an aggregation that finalizes the
+ * state of its leaf (reduce and transform).
+ *
+ * @tparam Aggregation    the aggregation of `cudf::detail::algebra`
+ * @tparam InputIterator  the input iterator, yielding lifted states of the aggregation's leaf
+ *
+ * @param d_in        the begin iterator
+ * @param num_items   the number of items
+ * @param aggregation the aggregation
+ * @param valid_count Number of valid items
+ * @param stream      CUDA stream used for device memory operations and kernel launches
+ * @param mr          Device memory resource used to allocate the returned scalar's device memory
+ * @returns Output scalar in device memory
+ */
+template <algebra::aggregation Aggregation, typename InputIterator>
+  requires(not algebra::finalizes_to_state<Aggregation>)
+std::unique_ptr<scalar> reduce(InputIterator d_in,
+                               cudf::size_type num_items,
+                               Aggregation const& aggregation,
+                               cudf::size_type valid_count,
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
+{
+  using Leaf       = algebra::single_leaf_t<Aggregation>;
+  using OutputType = algebra::result_t<Aggregation>;
+
+  auto const leaf          = Leaf{};
+  auto const initial_value = leaf.identity();
+  cudf::detail::device_scalar<typename Leaf::state_type> state{
+    initial_value, stream, cudf::get_current_device_resource_ref()};
+  reduce_states(d_in, num_items, leaf, initial_value, state.data(), stream);
+
+  // compute the result value from the state in device
   using ScalarType = cudf::scalar_type_t<OutputType>;
   auto result      = std::make_unique<ScalarType>(OutputType{0}, true, stream, mr);
   thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     intermediate_result.data(),
+                     state.data(),
                      1,
-                     [dres = result->data(), op, valid_count, ddof] __device__(auto i) {
-                       *dres = op.template compute_result<OutputType>(i, valid_count, ddof);
+                     [dres = result->data(), aggregation, valid_count] __device__(auto const& s) {
+                       *dres = algebra::finalize(aggregation, s, valid_count);
                      });
   return result;
 }

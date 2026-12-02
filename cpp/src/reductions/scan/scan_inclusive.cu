@@ -13,7 +13,6 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/scan.hpp>
 #include <cudf/detail/structs/utilities.hpp>
-#include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/reduction.hpp>
 #include <cudf/strings/detail/scan.hpp>
 #include <cudf/structs/detail/scan.hpp>
@@ -22,6 +21,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/functional>
+#include <cuda/iterator>
 #include <cuda/std/concepts>
 #include <cuda/std/functional>
 #include <cuda/stream>
@@ -63,60 +63,64 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> mask_scan(
 
 namespace {
 
-template <typename Op, typename T>
+// A scan accumulates in the type of its input, and its output is the states of the leaf.
+template <aggregation::Kind K, typename T>
 struct scan_functor {
   static std::unique_ptr<column> invoke(column_view const& input_view,
                                         bitmask_type const*,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
   {
+    using Leaf = algebra::algebra_for_t<K, T, T>;
+
     auto output_column = detail::allocate_like(
       input_view, input_view.size(), mask_allocation_policy::NEVER, stream, mr);
     mutable_column_view result = output_column->mutable_view();
 
-    auto d_input = column_device_view::create(input_view, stream);
+    auto d_input    = column_device_view::create(input_view, stream);
+    auto const leaf = Leaf{};
     auto const begin =
-      make_null_replacement_iterator(*d_input, Op::template identity<T>(), input_view.has_nulls());
+      cuda::transform_iterator(d_input->optional_begin<T>(nullate::DYNAMIC{input_view.has_nulls()}),
+                               algebra::lift_fn<Leaf>{leaf});
 
-    // CUB 2.0.0 requires that the binary operator returns the same type as the identity.
-    auto const binary_op = cudf::detail::cast_functor<T>(Op{});
     thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                            begin,
                            begin + input_view.size(),
                            result.data<T>(),
-                           binary_op);
+                           algebra::combine_fn<Leaf>{leaf});
 
     CUDF_CHECK_CUDA(stream.get());
     return output_column;
   }
 };
 
-template <typename Op>
-  requires(not cuda::std::same_as<Op, DeviceCount>)
-struct scan_functor<Op, cudf::string_view> {
+template <aggregation::Kind K>
+  requires(K != aggregation::COUNT_VALID)
+struct scan_functor<K, cudf::string_view> {
   static std::unique_ptr<column> invoke(column_view const& input_view,
                                         bitmask_type const* mask,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
   {
-    return cudf::strings::detail::scan_inclusive<Op>(input_view, mask, stream, mr);
+    return cudf::strings::detail::scan_inclusive<K>(input_view, mask, stream, mr);
   }
 };
 
-template <typename Op>
-  requires(not cuda::std::same_as<Op, DeviceCount>)
-struct scan_functor<Op, cudf::struct_view> {
+template <aggregation::Kind K>
+  requires(K != aggregation::COUNT_VALID)
+struct scan_functor<K, cudf::struct_view> {
   static std::unique_ptr<column> invoke(column_view const& input,
                                         bitmask_type const*,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
   {
-    return cudf::structs::detail::scan_inclusive<Op>(input, stream, mr);
+    return cudf::structs::detail::scan_inclusive<K>(input, stream, mr);
   }
 };
 
-template <cuda::std::same_as<DeviceCount> Op, typename T>
-struct scan_functor<Op, T> {
+// The counts have no state: the scan is the running count of valid rows under `mask`.
+template <typename T>
+struct scan_functor<aggregation::COUNT_VALID, T> {
   static std::unique_ptr<column> invoke(column_view const& input_view,
                                         bitmask_type const* mask,
                                         cuda::stream_ref stream,
@@ -147,19 +151,19 @@ struct scan_functor<Op, T> {
 /**
  * @brief Dispatcher for running a Scan operation on an input column
  *
- * @tparam Op device binary operator
+ * @tparam K The aggregation kind
  */
-template <typename Op>
+template <aggregation::Kind K>
 struct scan_dispatcher {
  private:
   template <typename T>
   static constexpr bool is_supported()
   {
-    if constexpr (std::is_same_v<Op, DeviceCount>) { return true; }
+    if constexpr (K == aggregation::COUNT_VALID) { return true; }
     if constexpr (std::is_same_v<T, cudf::struct_view>) {
-      return std::is_same_v<Op, DeviceMin> || std::is_same_v<Op, DeviceMax>;
+      return K == aggregation::MIN || K == aggregation::MAX;
     } else {
-      return std::is_invocable_v<Op, T, T> && !cudf::is_dictionary<T>();
+      return algebra::supported<K, T, T> && !cudf::is_dictionary<T>();
     }
   }
 
@@ -182,7 +186,7 @@ struct scan_dispatcher {
                                      cudf::memory_resources mr)
     requires(is_supported<T>())
   {
-    return scan_functor<Op, T>::invoke(input, output_mask, stream, mr);
+    return scan_functor<K, T>::invoke(input, output_mask, stream, mr);
   }
 
   template <typename T, typename... Args>
