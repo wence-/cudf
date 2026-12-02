@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -58,13 +59,22 @@ void check_input_types(column_view const& m2, column_view const& count)
                std::invalid_argument);
 }
 
-template <typename TargetType, typename TransformFunc>
-std::unique_ptr<column> compute_variance_std(TransformFunc&& transform_fn,
-                                             size_type size,
-                                             cuda::stream_ref stream,
-                                             cudf::memory_resources mr)
+/**
+ * @brief Finalize an aggregation over the moments of each group, from the M2 and the valid
+ * count of the group.
+ */
+template <typename Aggregation>
+std::unique_ptr<column> finalize_moments(column_view const& m2,
+                                         column_view const& count,
+                                         Aggregation const& aggregation,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
 {
-  auto output = make_numeric_column(
+  check_input_types(m2, count);
+
+  using TargetType = cudf::detail::algebra::result_t<Aggregation>;
+  auto const size  = m2.size();
+  auto output      = make_numeric_column(
     data_type(type_to_id<TargetType>()), size, mask_state::UNALLOCATED, stream, mr);
 
   // Since we may have new null rows depending on the group count, we need to generate a new null
@@ -74,10 +84,19 @@ std::unique_ptr<column> compute_variance_std(TransformFunc&& transform_fn,
 
   auto const out_it =
     cuda::make_zip_iterator(output->mutable_view().begin<TargetType>(), validity.begin());
-  thrust::tabulate(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   out_it,
-                   out_it + size,
-                   transform_fn);
+  thrust::tabulate(
+    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    out_it,
+    out_it + size,
+    [m2 = m2.begin<M2Type>(), count = count.begin<CountType>(), aggregation] __device__(
+      size_type const idx) -> cuda::std::pair<TargetType, bool> {
+      namespace algebra      = cudf::detail::algebra;
+      auto const group_count = count[idx];
+      if (not algebra::is_valid(aggregation, group_count)) { return {TargetType{}, false}; }
+      // The aggregation reads the M2 and the count of the state, not its mean
+      auto const state = algebra::moments_state<M2Type>{M2Type{0}, m2[idx], group_count};
+      return {algebra::finalize(aggregation, state, group_count), true};
+    });
 
   auto [null_mask, null_count] =
     cudf::detail::valid_if(validity.begin(), validity.end(), cuda::std::identity{}, stream, mr);
@@ -94,17 +113,8 @@ std::unique_ptr<column> compute_variance(column_view const& m2,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  check_input_types(m2, count);
-
-  auto const transform_func =
-    [m2 = m2.begin<M2Type>(), count = count.begin<CountType>(), ddof] __device__(
-      size_type const idx) -> cuda::std::pair<VarianceType, bool> {
-    auto const group_count = count[idx];
-    auto const df          = group_count - ddof;
-    if (group_count == 0 || df <= 0) { return {VarianceType{}, false}; }
-    return {m2[idx] / df, true};
-  };
-  return compute_variance_std<VarianceType>(transform_func, m2.size(), stream, mr);
+  return finalize_moments(
+    m2, count, cudf::detail::algebra::variance<M2Type, VarianceType>{ddof}, stream, mr);
 }
 
 std::unique_ptr<column> compute_std(column_view const& m2,
@@ -113,17 +123,8 @@ std::unique_ptr<column> compute_std(column_view const& m2,
                                     cuda::stream_ref stream,
                                     cudf::memory_resources mr)
 {
-  check_input_types(m2, count);
-
-  auto const transform_func =
-    [m2 = m2.begin<M2Type>(), count = count.begin<CountType>(), ddof] __device__(
-      size_type const idx) -> cuda::std::pair<StdType, bool> {
-    auto const group_count = count[idx];
-    auto const df          = group_count - ddof;
-    if (group_count == 0 || df <= 0) { return {StdType{}, false}; }
-    return {cuda::std::sqrt(m2[idx] / df), true};
-  };
-  return compute_variance_std<StdType>(transform_func, m2.size(), stream, mr);
+  return finalize_moments(
+    m2, count, cudf::detail::algebra::standard_deviation<M2Type, StdType>{ddof}, stream, mr);
 }
 
 }  // namespace cudf::groupby::detail

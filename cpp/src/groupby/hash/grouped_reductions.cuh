@@ -6,7 +6,9 @@
 #pragma once
 
 #include "compute_single_pass_aggs.hpp"
+#include "groupby/common/value_accessor.cuh"
 
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
@@ -52,17 +54,108 @@ struct reduction_columns {
   CUDF_HOST_DEVICE auto operator[](size_type column) const { return columns[column]; }
 };
 
+namespace algebra = cudf::detail::algebra;
+
+/// The tuning hint of a leaf, carried over to the leaves built from it.
+template <typename Leaf>
+struct block_reduce_hint {};
+
+template <typename Leaf>
+  requires requires { Leaf::block_reduce_algorithm; }
+struct block_reduce_hint<Leaf> {
+  static constexpr auto block_reduce_algorithm = Leaf::block_reduce_algorithm;
+};
+
+/// The states of a leaf as a leaf over themselves, for reducing partial states again: lifting
+/// is the identity, so folding is `combine`.
+template <algebra::monoid Leaf>
+struct states_of : block_reduce_hint<Leaf> {
+  using value_type = typename Leaf::state_type;
+  using state_type = typename Leaf::state_type;
+
+  static constexpr bool commutative = Leaf::commutative;
+
+  Leaf leaf;
+
+  CUDF_HOST_DEVICE state_type identity() const { return leaf.identity(); }
+  CUDF_HOST_DEVICE state_type lift(value_type const& state) const { return state; }
+  CUDF_HOST_DEVICE state_type combine(state_type const& lhs, state_type const& rhs) const
+  {
+    return leaf.combine(lhs, rhs);
+  }
+};
+
+/// A commutative binary operator and its initial value as a leaf, for a reduction whose value
+/// iterator already yields states.
+template <typename Op, typename T>
+struct operator_monoid : block_reduce_hint<Op> {
+  using value_type = T;
+  using state_type = T;
+
+  static constexpr bool commutative = true;
+
+  Op op;
+  T init;
+
+  CUDF_HOST_DEVICE state_type identity() const { return init; }
+  CUDF_HOST_DEVICE state_type lift(value_type const& state) const { return state; }
+  CUDF_HOST_DEVICE state_type combine(state_type const& lhs, state_type const& rhs) const
+  {
+    return op(lhs, rhs);
+  }
+};
+
+/// Maps a grouped position to the value of the input row at that position and its validity:
+/// the elements that a leaf folds.
+template <typename Source>
+struct grouped_value_fn {
+  size_type const* grouped_rows;
+  value_accessor<Source> value;
+  bool has_nulls;
+
+  __device__ cudf::detail::value_and_validity<Source> operator()(size_type position) const
+  {
+    auto const row = grouped_rows[position];
+    if (has_nulls && value.col.is_null_nocheck(row)) { return {Source{}, false}; }
+    return {value(row), true};
+  }
+};
+
+/// Maps a grouped position to the state of the input row at that position: its lifted value,
+/// or the identity for a null row. The states are reduced with `states_of`, which is the same
+/// reduction for a leaf without a `fold` of its own, and spares the kernel the validity of
+/// each element when the result does not need it.
+///
+/// The identity is a member, although the leaf could supply it: a batched reduction loads one
+/// of these per thread, and with this layout 64-bit MAX over many columns benchmarks 5% faster.
+template <algebra::monoid Leaf>
+struct grouped_state_fn {
+  size_type const* grouped_rows;
+  value_accessor<typename Leaf::value_type> value;
+  typename Leaf::state_type null_state;  ///< The identity of the leaf
+  bool has_nulls;
+  [[no_unique_address]] Leaf leaf;
+
+  __device__ typename Leaf::state_type operator()(size_type position) const
+  {
+    auto const row = grouped_rows[position];
+    return has_nulls && value.col.is_null_nocheck(row) ? null_state : leaf.lift(value(row));
+  }
+};
+
 /// Maximum rows per chunk, independent of the distribution of group sizes.
 constexpr size_type rows_per_chunk               = 1 << 10;
 constexpr thread_index_type reduction_block_size = 256;
 
 /// Fold groups no wider than a warp in one thread, using only their actual values.
-template <typename Columns, typename Op, typename T>
+template <typename Columns, typename Leaf>
 CUDF_KERNEL void reduce_small_groups_kernel(device_span<size_type const> offsets,
                                             Columns columns,
-                                            Op op,
-                                            T init)
+                                            Leaf leaf)
 {
+  using T                = typename Leaf::state_type;
+  auto const init        = leaf.identity();
+  auto const lift        = algebra::lift_fn<Leaf>{leaf};
   auto const num_groups  = static_cast<thread_index_type>(offsets.size() - 1);
   constexpr bool batched = !cuda::std::is_same_v<Columns, decltype(columns[size_type{0}])>;
   for (auto linear = cudf::detail::grid_1d::global_thread_id();
@@ -76,11 +169,11 @@ CUDF_KERNEL void reduce_small_groups_kernel(device_span<size_type const> offsets
     auto const begin  = static_cast<cuda::std::int64_t>(offsets[group]);
     auto const end    = static_cast<cuda::std::int64_t>(offsets[group + 1]);
     if (end - begin <= cudf::detail::warp_size) {
-      T partial = values[begin];
+      T partial = lift(values[begin]);
       for (auto position = begin + 1; position < end; ++position) {
-        partial = op(partial, values[position]);
+        partial = algebra::fold(leaf, partial, values[position]);
       }
-      output[group] = op(init, partial);
+      output[group] = leaf.combine(init, partial);
     }
   }
 }
@@ -91,26 +184,30 @@ template <int threads_per_segment,
           typename EndIterator,
           typename Columns,
           typename OutputIndexIterator,
-          typename Op,
-          typename T>
+          typename Leaf>
 CUDF_KERNEL void reduce_segments_kernel(size_type num_segments,
                                         BeginIterator begins,
                                         EndIterator ends,
                                         Columns columns,
                                         OutputIndexIterator output_indices,
-                                        Op op,
-                                        T init)
+                                        Leaf leaf)
 {
   static_assert(threads_per_segment == cudf::detail::warp_size ||
                 threads_per_segment == reduction_block_size);
-  // A reduction operator may override the algorithm used for parallel reduction within a
-  // thread block for the BlockReduce by defining a static constexpr member
-  // `block_reduce_algorithm` selecting a valid cub::BlockReduceAlgorithm entry. For
-  // example, merge_m2 uses BLOCK_REDUCE_RAKING to reduce the amount of arithmetic at the
-  // cost of slightly higher latency for under-occupied reductions.
+  using T         = typename Leaf::state_type;
+  auto const init = leaf.identity();
+  auto const lift = algebra::lift_fn<Leaf>{leaf};
+  // A leaf can be large (it may close over a row comparator), so the collective reduction
+  // refers to the kernel's leaf instead of holding a copy of it.
+  auto const op = [&leaf](T const& lhs, T const& rhs) { return leaf.combine(lhs, rhs); };
+  // A leaf may override the algorithm used for parallel reduction within a thread block for
+  // the BlockReduce by defining a static constexpr member `block_reduce_algorithm` selecting
+  // a valid cub::BlockReduceAlgorithm entry. For example, the moments leaf uses
+  // BLOCK_REDUCE_RAKING to reduce the amount of arithmetic at the cost of slightly higher
+  // latency for under-occupied reductions.
   constexpr auto block_algorithm = [] {
-    if constexpr (requires { Op::block_reduce_algorithm; }) {
-      return Op::block_reduce_algorithm;
+    if constexpr (requires { Leaf::block_reduce_algorithm; }) {
+      return Leaf::block_reduce_algorithm;
     } else {
       return cub::BLOCK_REDUCE_WARP_REDUCTIONS;
     }
@@ -144,10 +241,11 @@ CUDF_KERNEL void reduce_segments_kernel(size_type num_segments,
   }
   T partial     = init;
   auto position = begin + lane;
+  // Each lane folds the elements of its share; lanes then combine their states.
   if (position < end) {
-    partial = values[position];
+    partial = lift(values[position]);
     for (position += threads_per_segment; position < end; position += threads_per_segment) {
-      partial = op(partial, values[position]);
+      partial = algebra::fold(leaf, partial, values[position]);
     }
   }
   auto const valid_lanes =
@@ -162,15 +260,13 @@ template <int threads_per_segment,
           typename EndIterator,
           typename Columns,
           typename OutputIndexIterator,
-          typename Op,
-          typename T>
+          typename Leaf>
 void reduce_segments(size_type num_segments,
                      BeginIterator begins,
                      EndIterator ends,
                      Columns columns,
                      OutputIndexIterator output_indices,
-                     Op op,
-                     T init,
+                     Leaf leaf,
                      cuda::stream_ref stream)
 {
   if (num_segments == 0) { return; }
@@ -182,19 +278,21 @@ void reduce_segments(size_type num_segments,
     cudf::detail::grid_1d{num_collectives * threads_per_segment, reduction_block_size};
   reduce_segments_kernel<threads_per_segment>
     <<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
-      num_segments, begins, ends, columns, output_indices, op, init);
+      num_segments, begins, ends, columns, output_indices, leaf);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
 /// Small and bounded groups write final outputs; only long groups need chunk partials.
-template <typename Columns, typename Op, typename T>
+/// A thread folds the elements of its share of a group; shares are combined in an order that
+/// permutes the input, so the leaf must be commutative.
+template <typename Columns, algebra::commutative_monoid Leaf>
 void reduce_group_columns(grouped_rows const& grouped,
                           Columns columns,
-                          Op op,
-                          T init,
+                          Leaf const& leaf,
                           cuda::stream_ref stream,
                           cudf::memory_resources mr)
 {
+  using T                      = typename Leaf::state_type;
   auto const num_groups        = static_cast<size_type>(grouped.offsets.size() - 1);
   auto const num_warp_groups   = static_cast<size_type>(grouped.warp_groups.size());
   auto const num_long_groups   = grouped.group_chunks.empty()
@@ -221,7 +319,7 @@ void reduce_group_columns(grouped_rows const& grouped,
         auto const count =
           static_cast<size_type>(std::min(max_columns, thread_index_type{columns.size() - first}));
         reduce_group_columns(
-          grouped, reduction_columns{columns.columns + first, count}, op, init, stream, mr);
+          grouped, reduction_columns{columns.columns + first, count}, leaf, stream, mr);
         first += count;
       }
       return;
@@ -233,7 +331,7 @@ void reduce_group_columns(grouped_rows const& grouped,
     reduce_small_groups_kernel<<<config.num_blocks,
                                  config.num_threads_per_block,
                                  0,
-                                 stream.get()>>>(grouped.offsets, columns, op, init);
+                                 stream.get()>>>(grouped.offsets, columns, leaf);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   auto const group_ids = grouped.warp_groups.data();
@@ -244,8 +342,7 @@ void reduce_group_columns(grouped_rows const& grouped,
       cuda::make_permutation_iterator(grouped.offsets.begin() + 1, group_ids),
       columns,
       group_ids,
-      op,
-      init,
+      leaf,
       stream);
   }
   if (num_long_groups == 0) { return; }
@@ -266,16 +363,15 @@ void reduce_group_columns(grouped_rows const& grouped,
       cuda::make_permutation_iterator(ends, grouped.chunk_order.data()),
       first_columns,
       grouped.chunk_order.data(),
-      op,
-      init,
+      leaf,
       stream);
+    // The partial states of the chunks are states already
     reduce_segments<reduction_block_size>(num_long_groups,
                                           grouped.group_chunks.data(),
                                           grouped.group_chunks.data() + 1,
                                           final_columns,
                                           group_ids + num_direct_groups,
-                                          op,
-                                          init,
+                                          states_of<Leaf>{{}, leaf},
                                           stream);
   };
   using ValueIterator  = decltype(std::declval<Column>().values);
@@ -302,6 +398,20 @@ void reduce_group_columns(grouped_rows const& grouped,
   }
 }
 
+/// Reduces the elements of each group with a leaf. `values` yields, at each grouped position,
+/// an element of the leaf or an element and its validity.
+template <typename ValueIterator, typename OutputIterator, algebra::commutative_monoid Leaf>
+void reduce_groups(grouped_rows const& grouped,
+                   ValueIterator values,
+                   OutputIterator output,
+                   Leaf const& leaf,
+                   cuda::stream_ref stream,
+                   cudf::memory_resources mr)
+{
+  reduce_group_columns(grouped, column_reduction{values, output}, leaf, stream, mr);
+}
+
+/// Reduces the states that `values` yields with a commutative binary operator.
 template <typename ValueIterator, typename OutputIterator, typename Op, typename T>
 void reduce_groups(grouped_rows const& grouped,
                    ValueIterator values,
@@ -311,7 +421,7 @@ void reduce_groups(grouped_rows const& grouped,
                    cuda::stream_ref stream,
                    cudf::memory_resources mr)
 {
-  reduce_group_columns(grouped, column_reduction{values, output}, op, init, stream, mr);
+  reduce_groups(grouped, values, output, operator_monoid<Op, T>{{}, op, init}, stream, mr);
 }
 
 }  // namespace cudf::groupby::detail::hash

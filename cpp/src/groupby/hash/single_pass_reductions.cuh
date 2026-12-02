@@ -12,8 +12,8 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/aggregation/aggregation.cuh>
 #include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -51,93 +51,14 @@ value_accessor<T> reduction_context::accessor() const
   return value_accessor<T>{d_values};
 }
 
-/// Maps a grouped position to the value of the input row at that position, substituting
-/// `null_value` for null rows and optionally squaring the value.
-template <typename Source, typename Target, bool Square>
-struct grouped_value_fn {
-  size_type const* grouped_rows;
-  value_accessor<Source> value;
-  Target null_value;
-  bool has_nulls;
-
-  __device__ bool col_is_null(size_type row) const
+/// Splits the reduced state of a product into its components. For a state with validity these
+/// are the value and whether any of the reduced rows was valid, so that a nullable aggregation
+/// and its null mask come out of one pass.
+template <typename Product>
+struct split_product_fn {
+  __device__ auto operator()(typename Product::state_type const& state) const
   {
-    return has_nulls && value.col.is_null_nocheck(row);
-  }
-
-  __device__ Target compute(size_type row) const
-  {
-    auto const result = static_cast<Target>(value(row));
-    if constexpr (Square) { return result * result; }
-    return result;
-  }
-
-  __device__ Target operator()(size_type position) const
-  {
-    auto const row = grouped_rows[position];
-    return col_is_null(row) ? null_value : compute(row);
-  }
-};
-
-/// A reduced value together with whether any of the reduced rows was valid, so that a nullable
-/// aggregation and its null mask come out of one pass.
-template <typename Result>
-struct valid_value {
-  Result value;
-  bool valid;
-};
-
-template <typename Op, typename Result>
-struct valid_value_op {
-  __device__ valid_value<Result> operator()(valid_value<Result> const& lhs,
-                                            valid_value<Result> const& rhs) const
-  {
-    return {Op{}(lhs.value, rhs.value), lhs.valid || rhs.valid};
-  }
-};
-
-/// Maps a grouped position to the value of the input row at that position and its validity; null
-/// rows contribute the identity.
-template <typename Source, typename Target, bool Square>
-struct grouped_valid_value_fn {
-  grouped_value_fn<Source, Target, Square> value;
-
-  __device__ valid_value<Target> operator()(size_type position) const
-  {
-    auto const row = value.grouped_rows[position];
-    if (value.col_is_null(row)) { return {value.null_value, false}; }
-    return {value.compute(row), true};
-  }
-};
-
-template <typename Result>
-struct split_valid_value_fn {
-  __device__ cuda::std::tuple<Result, bool> operator()(valid_value<Result> const& v) const
-  {
-    return {v.value, v.valid};
-  }
-};
-
-/// Maps a grouped position to a SUM_OVERFLOW accumulator, treating nulls as a zero contribution.
-template <typename DeviceType, bool Nullable = false>
-struct grouped_sum_overflow_fn {
-  size_type const* grouped_rows;
-  value_accessor<DeviceType> value;
-  bool has_nulls;
-
-  using accumulator = cudf::reduction::detail::sum_overflow_result<DeviceType>;
-  using result_type = cuda::std::conditional_t<Nullable, valid_value<accumulator>, accumulator>;
-
-  __device__ result_type operator()(size_type position) const
-  {
-    auto const row    = grouped_rows[position];
-    bool const valid  = !has_nulls || !value.col.is_null_nocheck(row);
-    auto const result = accumulator{valid ? value(row) : DeviceType{0}, 0};
-    if constexpr (Nullable) {
-      return valid_value<accumulator>{result, valid};
-    } else {
-      return result;
-    }
+    return Product::components(state);
   }
 };
 
@@ -179,7 +100,9 @@ struct grouped_reduction_fn {
   {
     using Source = rep_type_t<T>;
     using Result = rep_type_t<cudf::detail::target_type_t<T, K>>;
-    using Op     = cudf::detail::corresponding_operator_t<K>;
+    // The leaf that accumulates in the result type. For MEAN it is the sum, which dividing by
+    // the count finalizes later.
+    using Leaf = algebra::single_leaf_t<algebra::algebra_for_t<K, Source, Result>>;
 
     auto result = make_fixed_width_column(cudf::detail::target_type(ctx.values_type, K),
                                           ctx.num_groups,
@@ -188,36 +111,33 @@ struct grouped_reduction_fn {
                                           mr.get_output_mr());
     if (ctx.num_groups == 0) { return result; }
 
-    using value_fn      = grouped_value_fn<Source, Result, K == aggregation::SUM_OF_SQUARES>;
-    auto const identity = Op::template identity<Result>();
-    auto const value =
-      value_fn{ctx.grouped.rows.data(), ctx.accessor<Source>(), identity, ctx.values.has_nulls()};
+    auto const leaf   = Leaf{};
     auto const output = result->mutable_view().begin<Result>();
     if (!ctx.nullable) {
-      reduce_groups(ctx.grouped,
-                    cudf::detail::make_counting_transform_iterator(0, value),
-                    output,
-                    Op{},
-                    identity,
-                    stream,
-                    mr);
+      // No validity is needed, so reduce the states of the rows.
+      auto const states = cudf::detail::make_counting_transform_iterator(
+        0,
+        grouped_state_fn<Leaf>{ctx.grouped.rows.data(),
+                               ctx.accessor<Source>(),
+                               leaf.identity(),
+                               ctx.values.has_nulls(),
+                               leaf});
+      reduce_groups(ctx.grouped, states, output, states_of<Leaf>{{}, leaf}, stream, mr);
       return result;
     }
+    auto const values = cudf::detail::make_counting_transform_iterator(
+      0,
+      grouped_value_fn<Source>{
+        ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
 
     // The validity of a group (any valid row) rides along with its value in one pass.
     cuda::device_buffer<bool> group_valid(
       stream, mr.get_temporary_mr(), ctx.num_groups, cuda::no_init);
-    auto const values = cudf::detail::make_counting_transform_iterator(
-      0, grouped_valid_value_fn < Source, Result, K == aggregation::SUM_OF_SQUARES > {value});
-    auto const outputs = cuda::transform_output_iterator{
-      cuda::make_zip_iterator(output, group_valid.data()), split_valid_value_fn<Result>{}};
-    reduce_groups(ctx.grouped,
-                  values,
-                  outputs,
-                  valid_value_op<Op, Result>{},
-                  valid_value<Result>{identity, false},
-                  stream,
-                  mr);
+    auto const outputs =
+      cuda::transform_output_iterator{cuda::make_zip_iterator(output, group_valid.data()),
+                                      split_product_fn<algebra::with_validity<Leaf>>{}};
+    reduce_groups(
+      ctx.grouped, values, outputs, algebra::with_validity<Leaf>{{leaf, {}}}, stream, mr);
     auto [null_mask, null_count] = make_mask_from_validity(
       group_valid.data(), group_valid.data() + group_valid.size(), stream, mr);
     result->set_null_mask(std::move(null_mask), null_count);
@@ -230,8 +150,8 @@ struct grouped_reduction_fn {
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr) const
   {
-    using Source      = rep_type_t<T>;
-    using accumulator = cudf::reduction::detail::sum_overflow_result<Source>;
+    using Source = rep_type_t<T>;
+    using Leaf   = algebra::sum_overflow<Source>;
 
     auto sum_child = make_fixed_width_column(
       ctx.values_type, ctx.num_groups, mask_state::UNALLOCATED, stream, mr.get_output_mr());
@@ -243,47 +163,34 @@ struct grouped_reduction_fn {
     auto null_mask = cudf::create_null_mask(0, mask_state::UNALLOCATED, stream, mr.get_output_mr());
     size_type null_count{0};
     if (ctx.num_groups > 0) {
+      auto const leaf   = Leaf{};
+      auto const values = cudf::detail::make_counting_transform_iterator(
+        0,
+        grouped_value_fn<Source>{
+          ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
       if (ctx.nullable) {
         null_mask =
           cudf::create_null_mask(ctx.num_groups, mask_state::ALL_VALID, stream, mr.get_output_mr());
         auto const mask   = null_mask.data();
-        auto const values = cudf::detail::make_counting_transform_iterator(
-          0,
-          grouped_sum_overflow_fn<Source, true>{
-            ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
         auto const output = cuda::tabulate_output_iterator{
           [sums      = sum_child->mutable_view().begin<Source>(),
            overflows = overflow_child->mutable_view().begin<bool>(),
-           mask] __device__(cuda::std::ptrdiff_t group, valid_value<accumulator> const& result) {
-            sums[group]      = result.value.sum;
-            overflows[group] = result.value.wraps != 0;
-            if (!result.valid) { cudf::clear_bit(mask, static_cast<size_type>(group)); }
+           mask] __device__(cuda::std::ptrdiff_t group,
+                            typename algebra::with_validity<Leaf>::state_type const& result) {
+            auto const [sum, valid] = algebra::with_validity<Leaf>::components(result);
+            sums[group]             = sum.sum;
+            overflows[group]        = sum.wraps != 0;
+            if (!valid) { cudf::clear_bit(mask, static_cast<size_type>(group)); }
           }};
         reduce_groups(
-          ctx.grouped,
-          values,
-          output,
-          valid_value_op<cudf::reduction::detail::overflow_sum_op<Source>, accumulator>{},
-          valid_value<accumulator>{accumulator{}, false},
-          stream,
-          mr);
+          ctx.grouped, values, output, algebra::with_validity<Leaf>{{leaf, {}}}, stream, mr);
         null_count = count_group_nulls(mask, ctx.num_groups, stream, mr);
       } else {
-        auto const values = cudf::detail::make_counting_transform_iterator(
-          0,
-          grouped_sum_overflow_fn<Source>{
-            ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
         auto const children = cuda::transform_output_iterator{
           cuda::make_zip_iterator(sum_child->mutable_view().begin<Source>(),
                                   overflow_child->mutable_view().begin<bool>()),
           split_sum_overflow_fn<Source>{}};
-        reduce_groups(ctx.grouped,
-                      values,
-                      children,
-                      cudf::reduction::detail::overflow_sum_op<Source>{},
-                      accumulator{},
-                      stream,
-                      mr);
+        reduce_groups(ctx.grouped, values, children, leaf, stream, mr);
       }
     }
 
@@ -318,14 +225,14 @@ struct grouped_reductions_fn {
                                                   cuda::stream_ref stream,
                                                   cudf::memory_resources mr) const
   {
-    using Source           = rep_type_t<T>;
-    using Result           = rep_type_t<cudf::detail::target_type_t<T, K>>;
-    using Op               = cudf::detail::corresponding_operator_t<K>;
-    using value_fn         = grouped_value_fn<Source, Result, K == aggregation::SUM_OF_SQUARES>;
+    using Source = rep_type_t<T>;
+    using Result = rep_type_t<cudf::detail::target_type_t<T, K>>;
+    // The leaf that accumulates in the result type. For MEAN it is the sum.
+    using Leaf             = algebra::single_leaf_t<algebra::algebra_for_t<K, Source, Result>>;
     auto const& first      = contexts.front();
     auto const num_columns = static_cast<size_type>(contexts.size());
     auto const temp_mr     = mr.get_temporary_mr();
-    auto const identity    = Op::template identity<Result>();
+    auto const leaf        = Leaf{};
     std::vector<std::unique_ptr<column>> results;
     results.reserve(num_columns);
     for (size_type i = 0; i < num_columns; ++i) {
@@ -339,17 +246,28 @@ struct grouped_reductions_fn {
     if (first.num_groups == 0) { return results; }
 
     auto const reduce = [&]<bool Nullable>() {
-      using Value   = cuda::std::conditional_t<Nullable, valid_value<Result>, Result>;
-      using ValueFn = cuda::std::conditional_t<
-        Nullable,
-        grouped_valid_value_fn<Source, Result, K == aggregation::SUM_OF_SQUARES>,
-        value_fn>;
+      // Without validity to produce, reduce the states of the rows.
+      using ValueFn =
+        cuda::std::conditional_t<Nullable, grouped_value_fn<Source>, grouped_state_fn<Leaf>>;
+      auto const make_values = [&](reduction_context const& ctx) {
+        if constexpr (Nullable) {
+          return cudf::detail::make_counting_transform_iterator(
+            0, ValueFn{ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
+        } else {
+          return cudf::detail::make_counting_transform_iterator(0,
+                                                                ValueFn{ctx.grouped.rows.data(),
+                                                                        ctx.accessor<Source>(),
+                                                                        leaf.identity(),
+                                                                        ctx.values.has_nulls(),
+                                                                        leaf});
+        }
+      };
       using ValueIterator =
         decltype(cudf::detail::make_counting_transform_iterator(0, std::declval<ValueFn>()));
       auto const make_output = [](Result* data, bool* validity) {
         if constexpr (Nullable) {
           return cuda::transform_output_iterator{cuda::make_zip_iterator(data, validity),
-                                                 split_valid_value_fn<Result>{}};
+                                                 split_product_fn<algebra::with_validity<Leaf>>{}};
         } else {
           return data;
         }
@@ -364,16 +282,8 @@ struct grouped_reductions_fn {
         Nullable ? static_cast<std::size_t>(num_columns) * first.num_groups : 0,
         cuda::no_init);
       for (size_type i = 0; i < num_columns; ++i) {
-        auto const& ctx  = contexts[i];
-        auto const value = value_fn{
-          ctx.grouped.rows.data(), ctx.accessor<Source>(), identity, ctx.values.has_nulls()};
-        auto const values = [&] {
-          if constexpr (Nullable) {
-            return cudf::detail::make_counting_transform_iterator(0, ValueFn{value});
-          } else {
-            return cudf::detail::make_counting_transform_iterator(0, value);
-          }
-        }();
+        auto const& ctx   = contexts[i];
+        auto const values = make_values(ctx);
         auto* validity =
           Nullable ? group_valid.data() + static_cast<std::size_t>(i) * first.num_groups : nullptr;
         columns.push_back(
@@ -385,24 +295,16 @@ struct grouped_reductions_fn {
         device_span<Descriptor>{device_columns.data(), device_columns.size()},
         host_span<Descriptor const>{columns},
         stream);
-      auto const operation = [] {
+      auto const columns_leaf = [&] {
         if constexpr (Nullable) {
-          return valid_value_op<Op, Result>{};
+          return algebra::with_validity<Leaf>{{leaf, {}}};
         } else {
-          return Op{};
-        }
-      }();
-      Value const init = [&] {
-        if constexpr (Nullable) {
-          return Value{identity, false};
-        } else {
-          return identity;
+          return states_of<Leaf>{{}, leaf};
         }
       }();
       reduce_group_columns(first.grouped,
                            reduction_columns{device_columns.data(), num_columns},
-                           operation,
-                           init,
+                           columns_leaf,
                            stream,
                            mr);
       if constexpr (Nullable) {

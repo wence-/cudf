@@ -24,32 +24,6 @@
 namespace cudf {
 namespace structs {
 namespace detail {
-namespace {
-
-/**
- * @brief Whether the struct at a row replaces the one at an earlier row as the minimum, or
- * as the maximum, of a scan. Of two structs that compare equal, the minimum keeps the
- * later row and the maximum the earlier one.
- *
- * Null structs are ordered by the comparator: after every other struct for the minimum and
- * before for the maximum, so that they are never selected over a valid row.
- */
-template <aggregation::Kind K, typename Less>
-struct struct_precedes_fn {
-  Less less;
-
-  // This function is explicitly prevented from inlining, because it calls to
-  // `Less::operator()` which is inlined and very heavy-weight. Inlining this would result
-  // in huge code and significantly compile time when instantiated and used with
-  // `thrust::inclusive_scan`.
-  __attribute__((noinline)) __device__ bool operator()(size_type later, size_type earlier) const
-  {
-    return K == aggregation::MIN ? !less(earlier, later) : less(earlier, later);
-  }
-};
-
-}  // namespace
-
 template <aggregation::Kind K>
 std::unique_ptr<column> scan_inclusive(column_view const& input,
                                        cuda::stream_ref stream,
@@ -62,17 +36,16 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
   auto const comparator = cudf::reduction::detail::arg_minmax_binop_generator::create<K>(
     input, stream, mrs.as_temporary());
 
-  // The state of the scan is the row index of the minimum (or maximum) struct so far
-  using Precedes  = struct_precedes_fn<K, decltype(comparator.less())>;
-  using Leaf      = cudf::detail::algebra::arg_extremum<Precedes>;
-  auto const leaf = Leaf{input.size(), Precedes{comparator.less()}};
+  // The state of the scan is the row index of the minimum (or maximum) struct so far. Null
+  // structs are ordered by the comparator so that they are never selected over a valid row.
+  auto const leaf = comparator.leaf();
   auto const rows = cuda::transform_iterator(cuda::counting_iterator<size_type>{0},
-                                             cudf::detail::algebra::lift_fn<Leaf>{leaf});
+                                             cudf::detail::algebra::lift_fn{leaf});
   thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                          rows,
                          rows + input.size(),
                          gather_map.begin(),
-                         cudf::detail::algebra::combine_fn<Leaf>{leaf});
+                         cudf::detail::algebra::combine_fn{leaf});
 
   // Gather the children columns of the input column. Must use `get_sliced_child` to properly
   // handle input in case it is a sliced view.

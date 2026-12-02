@@ -27,13 +27,17 @@ void scan_struct_argminmax(column_view const& values,
   using generator       = cudf::reduction::detail::arg_minmax_binop_generator;
   auto const comparator = is_min ? generator::create<aggregation::MIN>(values, stream, mr)
                                  : generator::create<aggregation::MAX>(values, stream, mr);
+  // The state of the scan is the row index of the minimum (or maximum) struct so far
+  auto const leaf = comparator.leaf();
+  auto const rows = cuda::transform_iterator(cuda::counting_iterator<size_type>{0},
+                                             cudf::detail::algebra::lift_fn{leaf});
   thrust::inclusive_scan_by_key(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
                                 group_labels.begin(),
                                 group_labels.end(),
-                                cuda::counting_iterator<size_type>{0},
+                                rows,
                                 output,
                                 cuda::std::equal_to{},
-                                comparator.binop());
+                                cudf::detail::algebra::combine_fn{leaf});
 }
 
 }  // namespace cudf::groupby::detail

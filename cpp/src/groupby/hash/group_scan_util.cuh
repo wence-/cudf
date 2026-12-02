@@ -12,13 +12,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/detail/aggregation/aggregation.cuh>
 #include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/structs/utilities.hpp>
-#include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/structs/struct_view.hpp>
 #include <cudf/structs/structs_column_view.hpp>
@@ -95,9 +94,10 @@ struct group_scan_functor<K, T> {
                                         cudf::memory_resources mr)
   {
     using DeviceType       = device_storage_type_t<T>;
-    using OpType           = cudf::detail::corresponding_operator_t<K>;
     using ResultType       = cudf::detail::target_type_t<T, K>;
     using ResultDeviceType = device_storage_type_t<ResultType>;
+    // The scan accumulates in the result type, and its output is the states of the leaf.
+    using Leaf = cudf::detail::algebra::algebra_for_t<K, DeviceType, ResultDeviceType>;
 
     auto result_type = is_fixed_point<T>()
                          ? data_type{type_to_id<ResultType>(), values.type().scale()}
@@ -123,16 +123,16 @@ struct group_scan_functor<K, T> {
                                     binop);
     };
 
+    auto const leaf    = Leaf{};
+    auto const lift    = cudf::detail::algebra::lift_fn<Leaf>{leaf};
+    auto const combine = cudf::detail::algebra::combine_fn<Leaf>{leaf};
     if (values.has_nulls()) {
-      auto input = cuda::transform_iterator(
-        make_null_replacement_iterator(*values_view, OpType::template identity<DeviceType>()),
-        cudf::detail::cast_fn<ResultDeviceType>{});
-      do_scan(input, result_view->begin<ResultDeviceType>(), OpType{});
+      auto input = cuda::transform_iterator(values_view->pair_begin<DeviceType, true>(), lift);
+      do_scan(input, result_view->begin<ResultDeviceType>(), combine);
       result->set_null_mask(cudf::detail::copy_bitmask(values, stream, mr), values.null_count());
     } else {
-      auto input = cuda::transform_iterator(values_view->begin<DeviceType>(),
-                                            cudf::detail::cast_fn<ResultDeviceType>{});
-      do_scan(input, result_view->begin<ResultDeviceType>(), OpType{});
+      auto input = cuda::transform_iterator(values_view->begin<DeviceType>(), lift);
+      do_scan(input, result_view->begin<ResultDeviceType>(), combine);
     }
     return result;
   }
@@ -146,7 +146,7 @@ struct group_scan_functor<K, cudf::string_view> {
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
   {
-    using OpType = cudf::detail::corresponding_operator_t<K>;
+    using Leaf = cudf::detail::algebra::algebra_for_t<K, string_view, string_view>;
 
     if (values.is_empty()) { return cudf::make_empty_column(cudf::type_id::STRING); }
 
@@ -167,12 +167,15 @@ struct group_scan_functor<K, cudf::string_view> {
                                     binop);
     };
 
+    auto const leaf    = Leaf{};
+    auto const lift    = cudf::detail::algebra::lift_fn<Leaf>{leaf};
+    auto const combine = cudf::detail::algebra::combine_fn<Leaf>{leaf};
     if (values.has_nulls()) {
-      auto input = make_null_replacement_iterator(
-        *values_view, OpType::template identity<string_view>(), values.has_nulls());
-      do_scan(input, results_vector.begin(), OpType{});
+      auto input = cuda::transform_iterator(values_view->pair_begin<string_view, true>(), lift);
+      do_scan(input, results_vector.begin(), combine);
     } else {
-      do_scan(values_view->begin<string_view>(), results_vector.begin(), OpType{});
+      auto input = cuda::transform_iterator(values_view->begin<string_view>(), lift);
+      do_scan(input, results_vector.begin(), combine);
     }
 
     // turn the string_view vector into a strings column

@@ -27,6 +27,10 @@
  *   state_type lift(value_type const&) const;  // Function to turn a value into state.
  *   // An associative binary operator combining two states.
  *   state_type combine(state_type const&, state_type const&) const;
+ *
+ *   // Optional. A cheaper form of `combine(state, lift(value))`, with exactly the same
+ *   // result. Consumers call the free function `fold`.
+ *   state_type fold(state_type const&, value_type const&) const;
  * };
  * @endcode
  *
@@ -62,16 +66,20 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/utilities/device_operators.cuh>
+#include <cudf/reduction/detail/sum_overflow.cuh>
 #include <cudf/types.hpp>
 
 #include <cub/block/block_reduce.cuh>
+#include <cuda/std/array>
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/std/optional>
+#include <cuda/std/tuple>
 #include <cuda/std/type_traits>
 #include <cuda/std/utility>
 
+#include <cstddef>
 #include <nv/target>
 
 namespace cudf::detail::algebra {
@@ -276,6 +284,42 @@ struct combine_fn {
   }
 };
 
+/**
+ * @brief Appends a value to a state.
+ *
+ * This is `leaf.combine(state, leaf.lift(value))`, computed by the `fold` member of the
+ * leaf if it has one. A leaf provides `fold` only as a cheaper way to the same state: the
+ * two are equal exactly (bitwise, treating all NaNs as equal), so a consumer may use
+ * either for any element.
+ *
+ * Consumers that walk elements one at a time (a thread folding its share of a group) call
+ * this; those that combine lifted states call `combine`.
+ */
+template <monoid Leaf>
+CUDF_HOST_DEVICE typename Leaf::state_type fold(Leaf const& leaf,
+                                                typename Leaf::state_type const& state,
+                                                typename Leaf::value_type const& value)
+{
+  if constexpr (requires { leaf.fold(state, value); }) {
+    return leaf.fold(state, value);
+  } else {
+    return leaf.combine(state, leaf.lift(value));
+  }
+}
+
+/**
+ * @brief Appends a value that may be missing to a state. A missing value leaves the state
+ * unchanged.
+ */
+template <monoid Leaf>
+CUDF_HOST_DEVICE typename Leaf::state_type fold(
+  Leaf const& leaf,
+  typename Leaf::state_type const& state,
+  value_and_validity<typename Leaf::value_type> const& value)
+{
+  return value.is_valid ? fold(leaf, state, value.value) : state;
+}
+
 // ---------------------------------------------------------------------------------------
 // Leaves
 
@@ -387,15 +431,15 @@ struct sum_of_squares : device_operator_monoid<DeviceSum, Source, State> {
  * @brief The state of `moments`: the count, mean and sum of squared deviations from the
  * mean of the elements combined so far.
  */
-template <typename Result>
+template <typename Result, typename Count = size_type>
 struct moments_state {
   Result mean;
   Result m2;
-  size_type count;
+  Count count;
 };
 
 /**
- * @brief The leaf of VARIANCE and STD.
+ * @brief The leaf of M2, VARIANCE and STD.
  *
  * Uses the pairwise approach of Chan, Golub, and LeVeque, _Algorithms for computing the
  * sample variance: analysis and recommendations_ (1983),
@@ -406,51 +450,121 @@ struct moments_state {
  * overflows, but whose mean does not, produce finite variance. This is algebraically
  * equivalent to the CGL algorithm in exact arithmetic, and has similar small-step
  * backward error bounds.
+ *
+ * @tparam Source The type of the elements
+ * @tparam Result The type of the mean and of the sum of squared deviations
+ * @tparam Count The type of the count. Merging partial states whose counts were summed
+ * elsewhere needs one wider than `size_type`.
+ * @tparam NonFiniteM2IsNaN Whether a single non-finite element has an undefined (NaN) sum
+ * of squared deviations, or zero.
+ * TODO: The two differ only for a state made of one non-finite element: its variance with
+ * `ddof == 0` is NaN in a groupby and zero in a reduction. The parameter keeps both until one
+ * is chosen, in its own change.
  */
-template <typename Source, cuda::std::floating_point Result>
+template <typename Source,
+          cuda::std::floating_point Result,
+          typename Count        = size_type,
+          bool NonFiniteM2IsNaN = false>
 struct moments {
   using value_type = Source;
-  using state_type = moments_state<Result>;
+  using state_type = moments_state<Result, Count>;
 
   static constexpr bool commutative = true;
 
   // Combining states is expensive. Raking block reductions use significantly less
-  // collective floating-point arithmetic than CUB's default.
+  // collective floating-point arithmetic than CUB's default. Although this operator is
+  // commutative, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY benchmarked as slower on B200.
   static constexpr auto block_reduce_algorithm = cub::BLOCK_REDUCE_RAKING;
 
-  CUDF_HOST_DEVICE constexpr state_type identity() const { return {Result{0}, Result{0}, 0}; }
-
-  CUDF_HOST_DEVICE constexpr state_type lift(value_type const& value) const
+  CUDF_HOST_DEVICE constexpr state_type identity() const
   {
-    return {static_cast<Result>(value), Result{0}, 1};
+    return {Result{0}, Result{0}, Count{0}};
+  }
+
+  CUDF_HOST_DEVICE state_type lift(value_type const& value) const
+  {
+    auto const x = static_cast<Result>(value);
+    if constexpr (NonFiniteM2IsNaN) {
+      return {x,
+              cuda::std::isfinite(x) ? Result{0} : cuda::std::numeric_limits<Result>::quiet_NaN(),
+              Count{1}};
+    } else {
+      return {x, Result{0}, Count{1}};
+    }
   }
 
   CUDF_HOST_DEVICE state_type combine(state_type const& lhs, state_type const& rhs) const
   {
     auto const m = lhs.count;
     auto const n = rhs.count;
-    // Empty states are identities, including when the other state is non-finite.
+    // Empty states are identities, including when the other state is non-finite. This also
+    // avoids inf * 0 for empty partials and retains the M2 of a single non-finite element.
     if (m == 0) { return rhs; }
     if (n == 0) { return lhs; }
+    // Make non-finite results independent of the order in which states are merged.
     if (!cuda::std::isfinite(lhs.mean) || !cuda::std::isfinite(rhs.mean)) {
       auto constexpr nan = cuda::std::numeric_limits<Result>::quiet_NaN();
       return {nan, nan, m + n};
     }
-    auto const delta         = rhs.mean - lhs.mean;
-    auto const inverse_count = [&]() -> Result {
-      if constexpr (cuda::std::is_same_v<Result, float>) {
-        // Counts up to 2^24 are exact in float, and rounding the double reciprocal to float
-        // gives the same result as a float reciprocal (53 >= 2 * 24 + 2), so skip the
-        // low-throughput fp64 path for FLOAT32 outputs.
-        NV_IF_TARGET(NV_IS_DEVICE,
-                     (if (m + n <= (1 << 24)) { return __frcp_rn(static_cast<float>(m + n)); }))
-      }
-      NV_IF_ELSE_TARGET(NV_IS_DEVICE,
-                        (return __drcp_rn(static_cast<double>(m + n));),
-                        (return 1.0 / static_cast<double>(m + n);))
-    }();
-    auto const delta_n = delta * inverse_count;
+    auto const delta   = rhs.mean - lhs.mean;
+    auto const delta_n = delta * reciprocal(m + n);
     return {lhs.mean + delta_n * n, lhs.m2 + rhs.m2 + delta * delta_n * m * n, m + n};
+  }
+
+  /**
+   * @brief `combine(state, lift(value))`, simplified for a right-hand state of one element.
+   *
+   * As well as avoiding some work compared to the full merge, this avoids the problem that
+   * subtracting the updated mean from the value would lose small deviations when the
+   * rounded mean equals the value.
+   */
+  CUDF_HOST_DEVICE state_type fold(state_type const& state, value_type const& value) const
+  {
+    if (state.count == 0) { return lift(value); }
+    auto const delta = static_cast<Result>(value) - state.mean;
+    // Preserve the general merge's non-finite/overflow behavior.
+    if (!cuda::std::isfinite(delta)) { return combine(state, lift(value)); }
+    auto const count   = state.count + Count{1};
+    auto const delta_n = delta * reciprocal(count);
+    return {state.mean + delta_n, state.m2 + delta * delta_n * state.count, count};
+  }
+
+ private:
+  // A rounded reciprocal avoids both full division and a count-dependent lookup, including
+  // when merging partials across chunks.
+  CUDF_HOST_DEVICE static Result reciprocal(Count count)
+  {
+    if constexpr (cuda::std::is_same_v<Result, float>) {
+      // Counts up to 2^24 are exact in float, and rounding the double reciprocal to float
+      // gives the same result as a float reciprocal (53 >= 2 * 24 + 2), so skip the
+      // low-throughput fp64 path for FLOAT32 outputs.
+      NV_IF_TARGET(NV_IS_DEVICE,
+                   (if (count <= (1 << 24)) { return __frcp_rn(static_cast<float>(count)); }))
+    }
+    NV_IF_ELSE_TARGET(NV_IS_DEVICE,
+                      (return __drcp_rn(static_cast<double>(count));),
+                      (return 1.0 / static_cast<double>(count);))
+  }
+};
+
+/**
+ * @brief SUM_OVERFLOW: the wrapping sum of the elements and the net number of times it
+ * has wrapped.
+ */
+template <typename Source>
+struct sum_overflow {
+  using value_type = Source;
+  using state_type = cudf::reduction::detail::sum_overflow_result<Source>;
+
+  static constexpr bool commutative = true;
+
+  CUDF_HOST_DEVICE state_type identity() const { return state_type{Source{0}, 0}; }
+
+  CUDF_HOST_DEVICE state_type lift(value_type const& value) const { return state_type{value, 0}; }
+
+  __device__ state_type combine(state_type const& lhs, state_type const& rhs) const
+  {
+    return cudf::reduction::detail::overflow_sum_op<Source>{}(lhs, rhs);
   }
 };
 
@@ -517,6 +631,205 @@ struct affine {
     return {lhs.first * rhs.first, lhs.second * rhs.first + rhs.second};
   }
 };
+
+/**
+ * @brief Whether any element was combined into the state. As elements are lifted only if
+ * they are valid, this is whether any element was valid.
+ *
+ * A component of a `direct_product`, for a consumer that has no cheaper way to the validity of
+ * a result.
+ */
+template <typename Source>
+struct any_valid {
+  using value_type = Source;
+  using state_type = bool;
+
+  static constexpr bool commutative = true;
+
+  CUDF_HOST_DEVICE constexpr state_type identity() const { return false; }
+  CUDF_HOST_DEVICE constexpr state_type lift(value_type const&) const { return true; }
+  CUDF_HOST_DEVICE constexpr state_type combine(state_type lhs, state_type rhs) const
+  {
+    return lhs || rhs;
+  }
+};
+
+/**
+ * @brief The number of elements combined into the state: the valid count.
+ *
+ * A component of a `direct_product`, for a consumer that has no cheaper way to the valid count.
+ */
+template <typename Source>
+struct count_valid {
+  using value_type = Source;
+  using state_type = size_type;
+
+  static constexpr bool commutative = true;
+
+  CUDF_HOST_DEVICE constexpr state_type identity() const { return 0; }
+  CUDF_HOST_DEVICE constexpr state_type lift(value_type const&) const { return 1; }
+  CUDF_HOST_DEVICE constexpr state_type combine(state_type lhs, state_type rhs) const
+  {
+    return lhs + rhs;
+  }
+};
+
+// ---------------------------------------------------------------------------------------
+// Adaptors
+
+namespace impl {
+/// The number of bytes of padding that follow the members of a struct with members `Ts`.
+template <typename... Ts>
+constexpr std::size_t tail_padding()
+{
+  std::size_t offset    = 0;
+  std::size_t alignment = 1;
+  ((offset    = (offset + alignof(Ts) - 1) / alignof(Ts) * alignof(Ts) + sizeof(Ts),
+    alignment = alignment > alignof(Ts) ? alignment : alignof(Ts)),
+   ...);
+  return (alignment - offset % alignment) % alignment;
+}
+
+/// Whether a struct with members `Ts`, in this order, has no padding between them.
+template <typename... Ts>
+constexpr bool is_packed()
+{
+  std::size_t offset = 0;
+  ((offset = (offset + alignof(Ts) - 1) / alignof(Ts) * alignof(Ts) + sizeof(Ts)), ...);
+  return offset == (sizeof(Ts) + ...);
+}
+
+// The states of the components and, when padding follows them, the padding as a last element,
+// so that every byte of a stored state is written and a state is stored at full width.
+template <std::size_t Padding, typename... Ts>
+struct padded_tuple {
+  using type = cuda::std::tuple<Ts..., cuda::std::array<unsigned char, Padding>>;
+};
+
+template <typename... Ts>
+struct padded_tuple<0, Ts...> {
+  using type = cuda::std::tuple<Ts...>;
+};
+}  // namespace impl
+
+/**
+ * @brief The state of `direct_product`: a tuple of one state per component, in order.
+ *
+ * Components are ordered so that there is no padding between them (wider alignment
+ * first). If padding follows them, it is the last element of the tuple.
+ */
+template <typename... States>
+  requires(impl::is_packed<States...>())
+using direct_product_state =
+  typename impl::padded_tuple<impl::tail_padding<States...>(), States...>::type;
+
+/**
+ * @brief Several leaves over the same elements, computed together: the state is one state
+ * per leaf and every operation is component-wise.
+ *
+ * A consumer uses it to compute several results in one pass over a column. It is a monoid
+ * whenever its components are, and commutative when they all are. `cuda::std::get<I>` of
+ * a state is the state of component `I`.
+ */
+template <monoid... Leaves>
+  requires(sizeof...(Leaves) >= 2)
+struct direct_product {
+  using value_type = cuda::std::common_type_t<typename Leaves::value_type...>;
+  using state_type = direct_product_state<typename Leaves::state_type...>;
+
+  static_assert((cuda::std::same_as<value_type, typename Leaves::value_type> and ...),
+                "The leaves of a direct product lift the same elements");
+  static_assert(sizeof(state_type) == (sizeof(typename Leaves::state_type) + ...) +
+                                        impl::tail_padding<typename Leaves::state_type...>(),
+                "The state stores its components in order, without padding between them");
+
+  static constexpr bool commutative = (Leaves::commutative and ...);
+
+  cuda::std::tuple<Leaves...> leaves{};
+
+  CUDF_HOST_DEVICE state_type identity() const { return identity(indices{}); }
+
+  CUDF_HOST_DEVICE state_type lift(value_type const& value) const { return lift(value, indices{}); }
+
+  CUDF_HOST_DEVICE state_type combine(state_type const& lhs, state_type const& rhs) const
+  {
+    return combine(lhs, rhs, indices{});
+  }
+
+  CUDF_HOST_DEVICE state_type fold(state_type const& state, value_type const& value) const
+  {
+    return fold(state, value, indices{});
+  }
+
+  /**
+   * @brief The states of the components: the state without its padding.
+   */
+  CUDF_HOST_DEVICE static cuda::std::tuple<typename Leaves::state_type...> components(
+    state_type const& state)
+  {
+    return components(state, indices{});
+  }
+
+ private:
+  using indices = cuda::std::index_sequence_for<Leaves...>;
+
+  static constexpr std::size_t padding = impl::tail_padding<typename Leaves::state_type...>();
+
+  CUDF_HOST_DEVICE static state_type make_state(typename Leaves::state_type const&... states)
+  {
+    if constexpr (padding == 0) {
+      return state_type{states...};
+    } else {
+      return state_type{states..., cuda::std::array<unsigned char, padding>{}};
+    }
+  }
+
+  template <std::size_t... I>
+  CUDF_HOST_DEVICE state_type identity(cuda::std::index_sequence<I...>) const
+  {
+    return make_state(cuda::std::get<I>(leaves).identity()...);
+  }
+
+  template <std::size_t... I>
+  CUDF_HOST_DEVICE state_type lift(value_type const& value, cuda::std::index_sequence<I...>) const
+  {
+    return make_state(cuda::std::get<I>(leaves).lift(value)...);
+  }
+
+  template <std::size_t... I>
+  CUDF_HOST_DEVICE state_type combine(state_type const& lhs,
+                                      state_type const& rhs,
+                                      cuda::std::index_sequence<I...>) const
+  {
+    return make_state(
+      cuda::std::get<I>(leaves).combine(cuda::std::get<I>(lhs), cuda::std::get<I>(rhs))...);
+  }
+
+  template <std::size_t... I>
+  CUDF_HOST_DEVICE state_type fold(state_type const& state,
+                                   value_type const& value,
+                                   cuda::std::index_sequence<I...>) const
+  {
+    return make_state(
+      cudf::detail::algebra::fold(cuda::std::get<I>(leaves), cuda::std::get<I>(state), value)...);
+  }
+
+  template <std::size_t... I>
+  CUDF_HOST_DEVICE static cuda::std::tuple<typename Leaves::state_type...> components(
+    state_type const& state, cuda::std::index_sequence<I...>)
+  {
+    return {cuda::std::get<I>(state)...};
+  }
+};
+
+/**
+ * @brief A leaf whose state also records whether any of its elements was valid, for a
+ * consumer that has no cheaper way to the validity of a result.
+ *
+ * The state is that of the leaf, then the flag.
+ */
+template <monoid Leaf>
+using with_validity = direct_product<Leaf, any_valid<typename Leaf::value_type>>;
 
 // ---------------------------------------------------------------------------------------
 // Aggregations over those leaves

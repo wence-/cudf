@@ -5,6 +5,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -40,36 +41,17 @@ struct merge_fn {
   __device__ cuda::std::tuple<count_type, result_type, result_type> operator()(
     size_type const group_idx) const
   {
-    count_type n{0};
-    result_type avg{0};
-    result_type m2{0};
+    // The partial results are states of the leaf that M2 reduces with; merging them is its
+    // `combine`. An empty partial is an identity.
+    auto const leaf = cudf::detail::algebra::moments<result_type, result_type, count_type, true>{};
+    auto merged     = leaf.identity();
 
     auto const start_idx = d_offsets[group_idx], end_idx = d_offsets[group_idx + 1];
     for (auto idx = start_idx; idx < end_idx; ++idx) {
-      auto const partial_n = d_counts[idx];
-      if (partial_n == 0) { continue; }
-      auto const partial_avg = d_means[idx];
-      auto const partial_m2  = d_M2s[idx];
-
-      // Merging an empty accumulator with a non-empty partial is an identity operation. Running
-      // the generic formula for this case can evaluate inf * 0 and turn extreme finite partials
-      // into NaN.
-      if (n == 0) {
-        n   = partial_n;
-        avg = partial_avg;
-        m2  = partial_m2;
-        continue;
-      }
-
-      auto const new_n   = n + partial_n;
-      auto const delta   = partial_avg - avg;
-      auto const delta_n = delta / new_n;
-      m2 += partial_m2 + delta * delta_n * n * partial_n;
-      avg += delta_n * partial_n;
-      n = new_n;
+      merged = leaf.combine(merged, {d_means[idx], d_M2s[idx], d_counts[idx]});
     }
 
-    return {n, avg, m2};
+    return {merged.count, merged.mean, merged.m2};
   }
 };
 

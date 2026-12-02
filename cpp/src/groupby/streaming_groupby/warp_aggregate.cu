@@ -6,6 +6,7 @@
 #include "groupby/hash/single_pass_reductions.cuh"
 #include "warp_aggregate.hpp"
 
+#include <cudf/detail/aggregation/aggregation.cuh>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/utilities/device_atomics.cuh>

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cudf/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/device_operators.cuh>
@@ -17,35 +18,27 @@ namespace reduction {
 namespace detail {
 
 /**
- * @brief Binary operator ArgMin/ArgMax with index values into the input table.
+ * @brief Whether a row replaces an earlier row as the minimum, or as the maximum, of the
+ * rows of a table.
+ *
+ * Of two rows that compare equal, the minimum keeps the later row and the maximum the
+ * earlier one.
  */
 template <typename DeviceComparator>
-struct row_arg_minmax_fn {
-  size_type const num_rows;
-  DeviceComparator const comp;
-  bool const is_arg_min;
-
-  row_arg_minmax_fn(size_type num_rows_, DeviceComparator comp_, bool const is_arg_min_)
-    : num_rows{num_rows_}, comp{std::move(comp_)}, is_arg_min{is_arg_min_}
-  {
-  }
+struct row_precedes_fn {
+  DeviceComparator comp;
+  bool is_arg_min;
 
   // This function is explicitly prevented from inlining, because it calls to
   // `DeviceComparator::operator()` which is inlined and very heavy-weight. Inlining
   // this would result in huge code and significantly compile time when instantiated and
   // used with `thrust::reduce_by_key` or `thrust::scan_by_key`.
-  __attribute__((noinline)) __device__ auto operator()(size_type lhs_idx, size_type rhs_idx) const
+  __attribute__((noinline)) __device__ bool operator()(size_type later, size_type earlier) const
   {
-    // The extra bounds checking is due to issue github.com/NVIDIA/cudf/issues/9156 and
-    // github.com/NVIDIA/thrust/issues/1525
-    // where invalid random values may be passed here by thrust::reduce_by_key
-    if (lhs_idx < 0 || lhs_idx >= num_rows) { return rhs_idx; }
-    if (rhs_idx < 0 || rhs_idx >= num_rows) { return lhs_idx; }
-
-    // Return `lhs_idx` iff:
-    //   row(lhs_idx) <  row(rhs_idx) and finding ArgMin, or
-    //   row(lhs_idx) >= row(rhs_idx) and finding ArgMax.
-    return comp(lhs_idx, rhs_idx) == is_arg_min ? lhs_idx : rhs_idx;
+    // The earlier row is kept iff:
+    //   row(earlier) <  row(later) and finding ArgMin, or
+    //   row(earlier) >= row(later) and finding ArgMax.
+    return comp(earlier, later) != is_arg_min;
   }
 };
 
@@ -148,10 +141,26 @@ class arg_minmax_binop_generator {
   auto less() const { return row_comparator.less<true>(cudf::nullate::DYNAMIC{has_nulls}); }
 
   /**
-   * @brief Generate the binary operator for ARGMIN/ARGMAX with index values into the input table.
-   * @return The binary operator for ARGMIN/ARGMAX
+   * @brief Generate the leaf for ARGMIN/ARGMAX, whose states are row indices of the input table.
+   *
+   * The bounds checking of the leaf is needed due to issue github.com/NVIDIA/cudf/issues/9156
+   * and github.com/NVIDIA/thrust/issues/1525, where invalid random values may be passed to the
+   * binary operator by `thrust::reduce_by_key`.
+   *
+   * @return The index leaf for ARGMIN/ARGMAX
    */
-  auto binop() const { return row_arg_minmax_fn(input_tview.num_rows(), less(), is_min_op); }
+  auto leaf() const
+  {
+    using Precedes = row_precedes_fn<decltype(less())>;
+    return cudf::detail::algebra::arg_extremum<Precedes>{input_tview.num_rows(),
+                                                         Precedes{less(), is_min_op}};
+  }
+
+  /**
+   * @brief Generate the binary operator for ARGMIN/ARGMAX with index values into the input table.
+   * @return The binary operator for ARGMIN/ARGMAX: the `combine` of `leaf()`
+   */
+  auto binop() const { return cudf::detail::algebra::combine_fn{leaf()}; }
 
   template <cudf::aggregation::Kind K>
   static auto create(column_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)

@@ -16,8 +16,8 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/array>
 #include <cuda/std/functional>
+#include <cuda/std/tuple>
 #include <cuda/std/type_traits>
 
 #include <algorithm>
@@ -26,62 +26,28 @@
 
 namespace cudf::groupby::detail::hash {
 
-/// Sums accumulated together when several additive aggregations are requested on one column.
-template <typename Result, bool HasPadding = (alignof(Result) > alignof(size_type))>
-struct fused_sums {
-  Result sum;
-  Result sum_of_squares;
-  size_type count;
-  // Materialize padding so vectorized loads of stored partials read initialized bytes.
-  cuda::std::array<size_type, alignof(Result) / sizeof(size_type) - 1> padding{};
-};
-
-template <typename Result>
-struct fused_sums<Result, false> {
-  Result sum;
-  Result sum_of_squares;
-  size_type count;
-};
-
-template <typename Result>
-struct fused_sums_plus {
-  __device__ fused_sums<Result> operator()(fused_sums<Result> const& lhs,
-                                           fused_sums<Result> const& rhs) const
-  {
-    return {lhs.sum + rhs.sum, lhs.sum_of_squares + rhs.sum_of_squares, lhs.count + rhs.count};
-  }
-};
-
-/// Maps a grouped position to the sums contributed by the input row at that position.
+/// Sums accumulated together when several additive aggregations are requested on one column:
+/// the sum, the sum of squares and the valid count, all in the accumulator type `Result`.
 template <typename Source, typename Result>
-struct grouped_fused_sums_fn {
-  size_type const* grouped_rows;
-  value_accessor<Source> value;
-  bool has_nulls;
-
-  __device__ fused_sums<Result> operator()(size_type position) const
-  {
-    auto const row = grouped_rows[position];
-    if (has_nulls && value.col.is_null_nocheck(row)) { return {Result{0}, Result{0}, 0}; }
-    auto const result = static_cast<Result>(value(row));
-    return {result, result * result, 1};
-  }
-};
+using fused_sums = algebra::direct_product<algebra::sum<Source, Result>,
+                                           algebra::sum_of_squares<Source, Result>,
+                                           algebra::count_valid<Source>>;
 
 /// Stores only the requested sums and any counts needed to derive their validity.
-template <typename Result>
+template <typename Source, typename Result>
 struct split_fused_sums_fn {
   Result* sum;
   Result* mean;
   Result* sum_of_squares;
   size_type* count;
 
-  __device__ void operator()(cuda::std::ptrdiff_t group, fused_sums<Result> const& sums) const
+  __device__ void operator()(cuda::std::ptrdiff_t group,
+                             typename fused_sums<Source, Result>::state_type const& sums) const
   {
-    if (sum != nullptr) { sum[group] = sums.sum; }
-    if (mean != nullptr) { mean[group] = sums.sum; }
-    if (sum_of_squares != nullptr) { sum_of_squares[group] = sums.sum_of_squares; }
-    if (count != nullptr) { count[group] = sums.count; }
+    if (sum != nullptr) { sum[group] = cuda::std::get<0>(sums); }
+    if (mean != nullptr) { mean[group] = cuda::std::get<0>(sums); }
+    if (sum_of_squares != nullptr) { sum_of_squares[group] = cuda::std::get<1>(sums); }
+    if (count != nullptr) { count[group] = cuda::std::get<2>(sums); }
   }
 };
 
@@ -180,20 +146,14 @@ struct fused_sums_fn {
     if (ctx.num_groups > 0) {
       auto const values = cudf::detail::make_counting_transform_iterator(
         0,
-        grouped_fused_sums_fn<Source, Result>{
+        grouped_value_fn<Source>{
           ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
-      auto const outputs = cuda::tabulate_output_iterator{split_fused_sums_fn<Result>{
+      auto const outputs = cuda::tabulate_output_iterator{split_fused_sums_fn<Source, Result>{
         sum ? sum->mutable_view().template begin<Result>() : nullptr,
         mean ? mean->mutable_view().template begin<Result>() : nullptr,
         sum_of_squares ? sum_of_squares->mutable_view().template begin<Result>() : nullptr,
         counts}};
-      reduce_groups(ctx.grouped,
-                    values,
-                    outputs,
-                    fused_sums_plus<Result>{},
-                    fused_sums<Result>{Result{0}, Result{0}, 0},
-                    stream,
-                    mr);
+      reduce_groups(ctx.grouped, values, outputs, fused_sums<Source, Result>{}, stream, mr);
     }
 
     std::vector<std::unique_ptr<column>> results;
