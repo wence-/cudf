@@ -322,17 +322,33 @@ CUDF_HOST_DEVICE typename Leaf::state_type fold(
 }
 
 /**
+ * @brief Whether the decimal scale of a state of `Leaf` depends on how many elements were
+ * combined into it: the leaf has a member `result_scale(scale, count)`.
+ *
+ * A product does. Its consumer must then know the count to give the result a scale, and
+ * states that combine different numbers of elements have different scales.
+ */
+template <typename Leaf>
+concept scale_depends_on_count = requires(Leaf const& leaf, int32_t scale, size_type count) {
+  { leaf.result_scale(scale, count) } -> cuda::std::same_as<int32_t>;
+};
+
+/**
  * @brief The decimal scale of a state that combines `count` lifted elements of scale
  * `scale`.
  *
- * It is the scale of the elements, unless the leaf has a member `result_scale`: a sum of
- * squares has twice the scale, a product of `count` elements `count` times it.
+ * It is the scale of the elements, unless the leaf says otherwise with a member
+ * `result_scale(scale)` (a sum of squares has twice the scale) or, if the scale depends
+ * on the count, `result_scale(scale, count)` (a product of `count` elements has `count`
+ * times the scale).
  */
 template <monoid Leaf>
 constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
 {
-  if constexpr (requires { leaf.result_scale(scale, count); }) {
+  if constexpr (scale_depends_on_count<Leaf>) {
     return leaf.result_scale(scale, count);
+  } else if constexpr (requires { leaf.result_scale(scale); }) {
+    return leaf.result_scale(scale);
   } else {
     return scale;
   }
@@ -468,7 +484,7 @@ struct sum_of_squares : device_operator_monoid<DeviceSum, Source, State> {
     return static_cast<State>(x * x);
   }
 
-  static constexpr int32_t result_scale(int32_t scale, size_type) { return scale * 2; }
+  static constexpr int32_t result_scale(int32_t scale) { return scale * 2; }
 };
 
 /**
