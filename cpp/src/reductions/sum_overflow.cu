@@ -7,40 +7,24 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
-#include <cudf/detail/iterator.cuh>
+#include <cudf/detail/aggregation/algebra/monoids.cuh>
+#include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/reduction/detail/reduction.cuh>
 #include <cudf/reduction/detail/reduction_functions.hpp>
-#include <cudf/reduction/detail/sum_overflow.cuh>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/iterator>
-#include <cuda/numeric>
 #include <cuda/stream>
-#include <thrust/transform_reduce.h>
 
 namespace cudf::reduction::detail {
 
 namespace {
-
-template <typename DeviceType>
-struct null_aware_to_sum_overflow {
-  cudf::column_device_view dcol;
-
-  CUDF_HOST_DEVICE null_aware_to_sum_overflow(cudf::column_device_view const& d) : dcol{d} {}
-
-  __device__ sum_overflow_result<DeviceType> operator()(cudf::size_type idx) const
-  {
-    return dcol.is_valid(idx) ? sum_overflow_result<DeviceType>{dcol.element<DeviceType>(idx), 0}
-                              : sum_overflow_result<DeviceType>{DeviceType{0}, 0};
-  }
-};
 
 template <typename Source>
 std::unique_ptr<cudf::scalar> make_sum_overflow_struct_scalar(
@@ -92,35 +76,35 @@ std::unique_ptr<cudf::scalar> sum_overflow_impl(
       DeviceType{0}, false, false, col.type(), stream, mr);
   }
 
-  auto dcol = cudf::column_device_view::create(col, stream);
+  using Leaf      = algebra::sum_overflow<DeviceType>;
+  using State     = typename Leaf::state_type;
+  auto const leaf = Leaf{};
 
-  sum_overflow_result<DeviceType> initial_value{DeviceType{0}, 0};
+  auto dcol          = cudf::column_device_view::create(col, stream);
+  auto initial_value = leaf.identity();
   if (init.has_value()) {
     auto const& init_scalar = static_cast<cudf::scalar_type_t<Source> const&>(init.value().get());
-    initial_value.sum       = static_cast<DeviceType>(init_scalar.value(stream));
+    initial_value           = leaf.lift(static_cast<DeviceType>(init_scalar.value(stream)));
   }
 
-  auto counting_iter = cuda::counting_iterator<cudf::size_type>{0};
-  sum_overflow_result<DeviceType> result;
-
+  cudf::detail::device_scalar<State> dev_result{
+    initial_value, stream, cudf::get_current_device_resource_ref()};
   if (col.has_nulls()) {
-    result = thrust::transform_reduce(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      counting_iter,
-      counting_iter + col.size(),
-      null_aware_to_sum_overflow<DeviceType>{*dcol},
-      initial_value,
-      overflow_sum_op<DeviceType>{});
+    reduce_states(make_row_state_iterator(col, *dcol, leaf),
+                  col.size(),
+                  leaf,
+                  initial_value,
+                  dev_result.data(),
+                  stream);
   } else {
-    auto input_iter = dcol->begin<DeviceType>();
-    result          = thrust::transform_reduce(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      input_iter,
-      input_iter + col.size(),
-      to_sum_overflow<DeviceType>{},
-      initial_value,
-      overflow_sum_op<DeviceType>{});
+    reduce_states(cuda::transform_iterator(dcol->begin<DeviceType>(), algebra::lift_fn<Leaf>{leaf}),
+                  col.size(),
+                  leaf,
+                  initial_value,
+                  dev_result.data(),
+                  stream);
   }
+  auto const result = dev_result.value(stream);
 
   // On overflow the sum value is unspecified; the boolean flag is the source of truth.
   return make_sum_overflow_struct_scalar<Source>(

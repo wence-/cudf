@@ -6,10 +6,9 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/aggregation/aggregation.cuh>
+#include <cudf/detail/aggregation/algebra/monoids.cuh>
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/iterator.cuh>
-#include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -53,24 +52,15 @@ struct bitwise_group_reduction_functor {
                                         mrs.as_temporary());
     };
 
-    auto const d_values_ptr       = column_device_view::create(values, stream);
-    auto const result_begin       = result->mutable_view().begin<T>();
-    auto const compute_bitwise_op = [&](auto const init, auto const bitop_fn) {
-      auto const inp_values = cudf::detail::make_counting_transform_iterator(
-        0, cudf::detail::null_replaced_value_accessor{*d_values_ptr, init, values.has_nulls()});
-      do_reduction(inp_values, result_begin, bitop_fn);
-    };
-
-    if (bit_op == bitwise_op::AND) {
-      using OpType = DeviceBitAnd;
-      compute_bitwise_op(OpType::identity<T>(), OpType{});
-    } else if (bit_op == bitwise_op::OR) {
-      using OpType = DeviceBitOr;
-      compute_bitwise_op(OpType::identity<T>(), OpType{});
-    } else {  // if (bit_op == bitwise_op::XOR)
-      using OpType = DeviceBitXor;
-      compute_bitwise_op(OpType::identity<T>(), OpType{});
-    }
+    auto const d_values_ptr = column_device_view::create(values, stream);
+    auto const result_begin = result->mutable_view().begin<T>();
+    using Leaf              = cudf::detail::algebra::bitwise<T, T>;
+    auto const leaf         = Leaf{bit_op};
+    auto const inp_values   = cudf::detail::make_counting_transform_iterator(
+      0,
+      cudf::detail::null_replaced_value_accessor{
+        *d_values_ptr, leaf.identity(), values.has_nulls()});
+    do_reduction(inp_values, result_begin, cudf::detail::algebra::combine_fn<Leaf>{leaf});
 
     if (values.has_nulls()) {
       cuda::device_buffer<bool> validity(
