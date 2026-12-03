@@ -6,11 +6,11 @@
 #pragma once
 
 #include "counts.hpp"
-#include "update_validity.hpp"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/null_mask.cuh>
+#include <cudf/detail/valid_if.cuh>
 #include <cudf/reduction/detail/segmented_reduction.cuh>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -92,9 +92,39 @@ std::unique_ptr<column> compound_segmented_reduction(column_view const& col,
                                               cudf::get_current_device_resource_ref());
   }
 
-  // Compute the output null mask
-  cudf::reduction::detail::segmented_update_validity(
-    *result, col, offsets, null_handling, std::nullopt, stream, mr);
+  // Compute the output null mask honoring both null_handling and the aggregation's validity rule.
+  auto [output_null_mask, output_null_count] = [&] {
+    auto const seg_begin = cuda::counting_iterator<size_type>{0};
+    auto const seg_end   = cuda::counting_iterator<size_type>{static_cast<size_type>(num_segments)};
+    if (col.has_nulls() and null_handling == null_policy::INCLUDE) {
+      auto const valid_bits =
+        cudf::detail::segmented_count_bits(col.null_mask(),
+                                           offsets.begin(),
+                                           offsets.end() - 1,
+                                           offsets.begin() + 1,
+                                           cudf::detail::count_bits_policy::SET_BITS,
+                                           stream,
+                                           mr.as_temporary());
+      return cudf::detail::valid_if(
+        seg_begin,
+        seg_end,
+        [valid_bits = valid_bits.data(), counts = counts.data(), aggregation] __device__(
+          size_type idx) {
+          return valid_bits[idx] == counts[idx] and algebra::is_valid(aggregation, counts[idx]);
+        },
+        stream,
+        mr);
+    }
+    return cudf::detail::valid_if(
+      seg_begin,
+      seg_end,
+      [counts = counts.data(), aggregation] __device__(size_type idx) {
+        return algebra::is_valid(aggregation, counts[idx]);
+      },
+      stream,
+      mr);
+  }();
+  result->set_null_mask(std::move(output_null_mask), output_null_count);
 
   return result;
 };

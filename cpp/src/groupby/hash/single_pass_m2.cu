@@ -24,10 +24,9 @@ namespace {
 template <typename T>
 concept count_type = cudf::is_integral_not_bool<T>() || cudf::is_floating_point<T>();
 
-/// The leaf of M2: count, mean and M2 in double precision. A group made of one non-finite
-/// value has an undefined M2.
+/// The leaf of M2: count, mean and M2 in double precision.
 template <typename T, count_type CountT>
-using m2_leaf = algebra::moments<T, double, CountT, true>;
+using m2_leaf = algebra::moments<T, double, CountT>;
 
 template <count_type T>
 struct split_m2 {

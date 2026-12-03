@@ -837,7 +837,6 @@ TEST_F(SegmentedReductionTestUntyped, SumOfSquaresNulls)
 
 TEST_F(SegmentedReductionTestUntyped, StandardDeviation)
 {
-  constexpr float NaN{std::numeric_limits<float>::quiet_NaN()};
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
@@ -847,7 +846,7 @@ TEST_F(SegmentedReductionTestUntyped, StandardDeviation)
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
 
   auto expected = cudf::test::fixed_width_column_wrapper<float>{
-    {NaN, 0.f, 10.f, static_cast<float>(std::sqrt(250.))}, {true, false, true, true}};
+    {0.f, 0.f, 10.f, static_cast<float>(std::sqrt(250.))}, {false, false, true, true}};
   auto result =
     cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
@@ -857,7 +856,6 @@ TEST_F(SegmentedReductionTestUntyped, StandardDeviation)
 
 TEST_F(SegmentedReductionTestUntyped, StandardDeviationNulls)
 {
-  constexpr double NaN{std::numeric_limits<double>::quiet_NaN()};
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 0, 20, 30, 54, 63, 0, 72, 81}, {true, false, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
@@ -867,20 +865,19 @@ TEST_F(SegmentedReductionTestUntyped, StandardDeviationNulls)
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT64};
 
   auto expected = cudf::test::fixed_width_column_wrapper<double>{
-    {NaN, 0., std::sqrt(50.), std::sqrt(135.)}, {true, false, true, true}};
+    {0., 0., std::sqrt(50.), std::sqrt(135.)}, {false, false, true, true}};
   auto result =
     cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
 
   expected =
-    cudf::test::fixed_width_column_wrapper<double>{{NaN, 0., 0., 0.}, {true, false, false, false}};
+    cudf::test::fixed_width_column_wrapper<double>{{0., 0., 0., 0.}, {false, false, false, false}};
   result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
 }
 
 TEST_F(SegmentedReductionTestUntyped, Variance)
 {
-  constexpr float NaN{std::numeric_limits<float>::quiet_NaN()};
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
@@ -889,18 +886,30 @@ TEST_F(SegmentedReductionTestUntyped, Variance)
   auto const agg         = cudf::make_variance_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
 
-  auto expected = cudf::test::fixed_width_column_wrapper<float>{{NaN, 0.f, 100.f, 250.f},
-                                                                {true, false, true, true}};
+  auto expected = cudf::test::fixed_width_column_wrapper<float>{{0.f, 0.f, 100.f, 250.f},
+                                                                {false, false, true, true}};
   auto result =
     cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
   result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
+
+  // ddof = 0 makes single-element segments valid with variance 0
+  auto const agg0 = cudf::make_variance_aggregation<cudf::segmented_reduce_aggregation>(0);
+  auto expected0  = cudf::test::fixed_width_column_wrapper<float>{{0.f, 0.f, 200.f / 3.f, 200.f},
+                                                                  {true, false, true, true}};
+  result = cudf::segmented_reduce(input, d_offsets, *agg0, output_type, cudf::null_policy::EXCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected0);
+
+  // Negative ddof is rejected
+  auto const bad_agg = cudf::make_variance_aggregation<cudf::segmented_reduce_aggregation>(-1);
+  EXPECT_THROW(
+    cudf::segmented_reduce(input, d_offsets, *bad_agg, output_type, cudf::null_policy::EXCLUDE),
+    std::domain_error);
 }
 
 TEST_F(SegmentedReductionTestUntyped, VarianceNulls)
 {
-  constexpr double NaN{std::numeric_limits<double>::quiet_NaN()};
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 0, 20, 30, 54, 63, 0, 72, 81}, {true, false, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
@@ -910,13 +919,13 @@ TEST_F(SegmentedReductionTestUntyped, VarianceNulls)
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT64};
 
   auto expected =
-    cudf::test::fixed_width_column_wrapper<double>{{NaN, 0., 50., 135.}, {true, false, true, true}};
+    cudf::test::fixed_width_column_wrapper<double>{{0., 0., 50., 135.}, {false, false, true, true}};
   auto result =
     cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
 
   expected =
-    cudf::test::fixed_width_column_wrapper<double>{{NaN, 0., 0., 0.}, {true, false, false, false}};
+    cudf::test::fixed_width_column_wrapper<double>{{0., 0., 0., 0.}, {false, false, false, false}};
   result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
 }

@@ -23,6 +23,7 @@
 
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 
 /**
@@ -104,13 +105,13 @@ struct segmented_kind_reduction_fn {
       } else if constexpr (cuda::std::floating_point<ResultType> and
                            algebra::supported<K, ElementType, ResultType>) {
         // An aggregation that finalizes its state is reduced to floating-point results only.
+        auto const aggregation =
+          algebra::from_request<algebra::algebra_for_t<K, ElementType, ResultType>>(self.agg);
+        if constexpr (requires { aggregation.ddof; }) {
+          CUDF_EXPECTS(aggregation.ddof >= 0, "ddof must be non-negative", std::domain_error);
+        }
         return compound::detail::compound_segmented_reduction(
-          self.col,
-          self.offsets,
-          self.null_handling,
-          algebra::from_request<algebra::algebra_for_t<K, ElementType, ResultType>>(self.agg),
-          self.stream,
-          self.mr);
+          self.col, self.offsets, self.null_handling, aggregation, self.stream, self.mr);
       } else {
         CUDF_FAIL("Unsupported output data type");
       }

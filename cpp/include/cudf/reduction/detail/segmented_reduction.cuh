@@ -182,8 +182,9 @@ void segmented_reduce(InputIterator d_in,
                     d_out,
                     [states = states.data(), aggregation, d_valid_counts] __device__(auto idx) {
                       auto const count = d_valid_counts[idx];
-                      return count > 0 ? algebra::finalize(aggregation, states[idx], count)
-                                       : OutputType{0};
+                      return algebra::is_valid(aggregation, count)
+                               ? algebra::finalize(aggregation, states[idx], count)
+                               : OutputType{0};
                     });
 }
 

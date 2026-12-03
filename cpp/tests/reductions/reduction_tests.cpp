@@ -980,6 +980,28 @@ TEST_F(StableVarianceReductionTest, InfinityPositionDoesNotChangeResult)
   EXPECT_EQ(std::isinf(first), std::isinf(middle));
 }
 
+TEST_F(StableVarianceReductionTest, SingleNonFiniteElement)
+{
+  auto const inf = std::numeric_limits<double>::infinity();
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  for (double const val : {inf, -inf, nan}) {
+    cudf::test::fixed_width_column_wrapper<double> col{val};
+    auto const [var0, valid0] =
+      reduction_test<double>(col, *cudf::make_variance_aggregation<reduce_aggregation>(0));
+    EXPECT_TRUE(valid0);
+    EXPECT_TRUE(std::isnan(var0));
+
+    auto const [std0, std_valid0] =
+      reduction_test<double>(col, *cudf::make_std_aggregation<reduce_aggregation>(0));
+    EXPECT_TRUE(std_valid0);
+    EXPECT_TRUE(std::isnan(std0));
+
+    auto const [var1, valid1] =
+      reduction_test<double>(col, *cudf::make_variance_aggregation<reduce_aggregation>(1));
+    EXPECT_FALSE(valid1);
+  }
+}
+
 TEST_F(StableVarianceReductionTest, Float32Output)
 {
   // A FLOAT32 output type selects the float merge path. Use enough rows that the top-level merges

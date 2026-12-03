@@ -178,13 +178,8 @@ struct moments_state {
  * @tparam Result The type of the mean and of the sum of squared deviations
  * @tparam Count The type of the count. Merging partial states whose counts were summed
  * elsewhere needs one wider than `size_type`.
- * @tparam NonFiniteM2IsNaN Whether a single non-finite element has an undefined (NaN) sum
- * of squared deviations, or zero.
  */
-template <typename Source,
-          cuda::std::floating_point Result,
-          typename Count        = size_type,
-          bool NonFiniteM2IsNaN = false>
+template <typename Source, cuda::std::floating_point Result, typename Count = size_type>
   requires(not cudf::concepts::nested<Source> and not cudf::concepts::dictionary<Source> and
            not cudf::concepts::fixed_point<Source> and cuda::std::convertible_to<Source, Result>)
 struct moments {
@@ -206,13 +201,9 @@ struct moments {
   CUDF_HOST_DEVICE state_type lift(value_type const& value) const
   {
     auto const x = static_cast<Result>(value);
-    if constexpr (NonFiniteM2IsNaN) {
-      return {x,
-              cuda::std::isfinite(x) ? Result{0} : cuda::std::numeric_limits<Result>::quiet_NaN(),
-              Count{1}};
-    } else {
-      return {x, Result{0}, Count{1}};
-    }
+    return {x,
+            cuda::std::isfinite(x) ? Result{0} : cuda::std::numeric_limits<Result>::quiet_NaN(),
+            Count{1}};
   }
 
   CUDF_HOST_DEVICE state_type combine(state_type const& lhs, state_type const& rhs) const

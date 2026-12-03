@@ -43,7 +43,7 @@ struct merge_fn {
   {
     // The partial results are states of the leaf that M2 reduces with; merging them is its
     // `combine`. An empty partial is an identity.
-    auto const leaf = cudf::detail::algebra::moments<result_type, result_type, count_type, true>{};
+    auto const leaf = cudf::detail::algebra::moments<result_type, result_type, count_type>{};
     auto merged     = leaf.identity();
 
     auto const start_idx = d_offsets[group_idx], end_idx = d_offsets[group_idx + 1];
