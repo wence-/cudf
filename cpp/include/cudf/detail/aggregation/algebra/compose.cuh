@@ -14,7 +14,6 @@
 #include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/aggregation/algebra/monoids.cuh>
 
-#include <cuda/std/array>
 #include <cuda/std/concepts>
 #include <cuda/std/tuple>
 #include <cuda/std/type_traits>
@@ -24,7 +23,101 @@
 
 namespace cudf::detail::algebra {
 
+/**
+ * @brief Minimal aggregate tuple with guaranteed forward member layout.
+ *
+ * Used for `direct_product`'s state and leaf storage instead of `cuda::std::tuple` to avoid
+ * heavy tuple template instantiation overhead in CUDA translation units and to guarantee
+ * forward field order with any trailing padding array.
+ */
+template <typename... Ts>
+struct product_tuple;
+
+template <typename T0, typename T1>
+struct product_tuple<T0, T1> {
+  T0 v0;
+  T1 v1;
+};
+
+template <typename T0, typename T1, typename T2>
+struct product_tuple<T0, T1, T2> {
+  T0 v0;
+  T1 v1;
+  T2 v2;
+};
+
+template <typename T0, typename T1, typename T2, typename T3>
+struct product_tuple<T0, T1, T2, T3> {
+  T0 v0;
+  T1 v1;
+  T2 v2;
+  T3 v3;
+};
+
+template <typename T0, typename T1, typename T2, typename T3, typename T4>
+struct product_tuple<T0, T1, T2, T3, T4> {
+  T0 v0;
+  T1 v1;
+  T2 v2;
+  T3 v3;
+  T4 v4;
+};
+
+template <typename T0, typename T1, typename T2, typename T3, typename T4, typename T5>
+struct product_tuple<T0, T1, T2, T3, T4, T5> {
+  T0 v0;
+  T1 v1;
+  T2 v2;
+  T3 v3;
+  T4 v4;
+  T5 v5;
+};
+
+template <std::size_t I, typename... Ts>
+  requires(I < sizeof...(Ts))
+CUDF_HOST_DEVICE constexpr auto const& get(product_tuple<Ts...> const& t) noexcept
+{
+  if constexpr (I == 0) {
+    return t.v0;
+  } else if constexpr (I == 1) {
+    return t.v1;
+  } else if constexpr (I == 2) {
+    return t.v2;
+  } else if constexpr (I == 3) {
+    return t.v3;
+  } else if constexpr (I == 4) {
+    return t.v4;
+  } else {
+    return t.v5;
+  }
+}
+
+template <std::size_t I, typename... Ts>
+  requires(I < sizeof...(Ts))
+CUDF_HOST_DEVICE constexpr auto& get(product_tuple<Ts...>& t) noexcept
+{
+  if constexpr (I == 0) {
+    return t.v0;
+  } else if constexpr (I == 1) {
+    return t.v1;
+  } else if constexpr (I == 2) {
+    return t.v2;
+  } else if constexpr (I == 3) {
+    return t.v3;
+  } else if constexpr (I == 4) {
+    return t.v4;
+  } else {
+    return t.v5;
+  }
+}
+
 namespace impl {
+/// Explicit trailing padding bytes so every byte of a stored state is written.
+template <std::size_t N>
+struct tail_pad {
+  unsigned char bytes[N]{};
+};
+
 /// The number of bytes of padding that follow the members of a struct with members `Ts`.
 template <typename... Ts>
 constexpr std::size_t tail_padding()
@@ -50,12 +143,12 @@ constexpr bool is_packed()
 // so that every byte of a stored state is written and a state is stored at full width.
 template <std::size_t Padding, typename... Ts>
 struct padded_tuple {
-  using type = cuda::std::tuple<Ts..., cuda::std::array<unsigned char, Padding>>;
+  using type = product_tuple<Ts..., tail_pad<Padding>>;
 };
 
 template <typename... Ts>
 struct padded_tuple<0, Ts...> {
-  using type = cuda::std::tuple<Ts...>;
+  using type = product_tuple<Ts...>;
 };
 }  // namespace impl
 
@@ -76,7 +169,7 @@ using direct_product_state =
  * per leaf and every operation is component-wise.
  *
  * A consumer uses it to compute several results in one pass over a column. It is a monoid
- * whenever its components are, and commutative when they all are. `cuda::std::get<I>` of
+ * whenever its components are, and commutative when they all are. `algebra::get<I>` of
  * a state is the state of component `I`.
  */
 template <monoid... Leaves>
@@ -93,7 +186,7 @@ struct direct_product {
 
   static constexpr bool commutative = (Leaves::commutative and ...);
 
-  cuda::std::tuple<Leaves...> leaves{};
+  product_tuple<Leaves...> leaves{};
 
   CUDF_HOST_DEVICE state_type identity() const { return identity(indices{}); }
 
@@ -128,20 +221,20 @@ struct direct_product {
     if constexpr (padding == 0) {
       return state_type{states...};
     } else {
-      return state_type{states..., cuda::std::array<unsigned char, padding>{}};
+      return state_type{states..., impl::tail_pad<padding>{}};
     }
   }
 
   template <std::size_t... I>
   CUDF_HOST_DEVICE state_type identity(cuda::std::index_sequence<I...>) const
   {
-    return make_state(cuda::std::get<I>(leaves).identity()...);
+    return make_state(get<I>(leaves).identity()...);
   }
 
   template <std::size_t... I>
   CUDF_HOST_DEVICE state_type lift(value_type const& value, cuda::std::index_sequence<I...>) const
   {
-    return make_state(cuda::std::get<I>(leaves).lift(value)...);
+    return make_state(get<I>(leaves).lift(value)...);
   }
 
   template <std::size_t... I>
@@ -149,8 +242,7 @@ struct direct_product {
                                       state_type const& rhs,
                                       cuda::std::index_sequence<I...>) const
   {
-    return make_state(
-      cuda::std::get<I>(leaves).combine(cuda::std::get<I>(lhs), cuda::std::get<I>(rhs))...);
+    return make_state(get<I>(leaves).combine(get<I>(lhs), get<I>(rhs))...);
   }
 
   template <std::size_t... I>
@@ -158,15 +250,14 @@ struct direct_product {
                                    value_type const& value,
                                    cuda::std::index_sequence<I...>) const
   {
-    return make_state(
-      cudf::detail::algebra::fold(cuda::std::get<I>(leaves), cuda::std::get<I>(state), value)...);
+    return make_state(cudf::detail::algebra::fold(get<I>(leaves), get<I>(state), value)...);
   }
 
   template <std::size_t... I>
   CUDF_HOST_DEVICE static cuda::std::tuple<typename Leaves::state_type...> components(
     state_type const& state, cuda::std::index_sequence<I...>)
   {
-    return {cuda::std::get<I>(state)...};
+    return {get<I>(state)...};
   }
 };
 

@@ -48,19 +48,19 @@ struct store_fused_minmax_sum_fn {
   __device__ void operator()(cuda::std::ptrdiff_t group,
                              typename fused_minmax<Source>::state_type const& value) const
   {
-    if (minimum != nullptr) { minimum[group] = cuda::std::get<0>(value); }
-    if (maximum != nullptr) { maximum[group] = cuda::std::get<1>(value); }
-    if (valid != nullptr) { valid[group] = cuda::std::get<2>(value); }
+    if (minimum != nullptr) { minimum[group] = algebra::get<0>(value); }
+    if (maximum != nullptr) { maximum[group] = algebra::get<1>(value); }
+    if (valid != nullptr) { valid[group] = algebra::get<2>(value); }
   }
 
   __device__ void operator()(
     cuda::std::ptrdiff_t group,
     typename fused_minmax_sum<Source, Result>::state_type const& value) const
   {
-    if (minimum != nullptr) { minimum[group] = cuda::std::get<1>(value); }
-    if (maximum != nullptr) { maximum[group] = cuda::std::get<2>(value); }
-    if (sum != nullptr) { sum[group] = cuda::std::get<0>(value); }
-    if (valid != nullptr) { valid[group] = cuda::std::get<3>(value); }
+    if (minimum != nullptr) { minimum[group] = algebra::get<1>(value); }
+    if (maximum != nullptr) { maximum[group] = algebra::get<2>(value); }
+    if (sum != nullptr) { sum[group] = algebra::get<0>(value); }
+    if (valid != nullptr) { valid[group] = algebra::get<3>(value); }
   }
 };
 

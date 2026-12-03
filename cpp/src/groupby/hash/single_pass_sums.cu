@@ -44,10 +44,10 @@ struct split_fused_sums_fn {
   __device__ void operator()(cuda::std::ptrdiff_t group,
                              typename fused_sums<Source, Result>::state_type const& sums) const
   {
-    if (sum != nullptr) { sum[group] = cuda::std::get<0>(sums); }
-    if (mean != nullptr) { mean[group] = cuda::std::get<0>(sums); }
-    if (sum_of_squares != nullptr) { sum_of_squares[group] = cuda::std::get<1>(sums); }
-    if (count != nullptr) { count[group] = cuda::std::get<2>(sums); }
+    if (sum != nullptr) { sum[group] = algebra::get<0>(sums); }
+    if (mean != nullptr) { mean[group] = algebra::get<0>(sums); }
+    if (sum_of_squares != nullptr) { sum_of_squares[group] = algebra::get<1>(sums); }
+    if (count != nullptr) { count[group] = algebra::get<2>(sums); }
   }
 };
 

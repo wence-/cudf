@@ -71,8 +71,8 @@ template <typename T>
 struct assign_min_max {
   __device__ void operator()()
   {
-    *min_data = cuda::std::get<0>(*result);
-    *max_data = cuda::std::get<1>(*result);
+    *min_data = algebra::get<0>(*result);
+    *max_data = algebra::get<1>(*result);
   }
 
   typename minmax_leaf<T>::state_type const* result;
@@ -118,8 +118,8 @@ struct minmax_functor {
     // copy the state to the host; does not copy the strings
     auto const host_result = dev_result.value(stream);
     // strings are copied to create the scalars here
-    return {std::make_unique<string_scalar>(cuda::std::get<0>(host_result), true, stream, mr),
-            std::make_unique<string_scalar>(cuda::std::get<1>(host_result), true, stream, mr)};
+    return {std::make_unique<string_scalar>(algebra::get<0>(host_result), true, stream, mr),
+            std::make_unique<string_scalar>(algebra::get<1>(host_result), true, stream, mr)};
   }
 
   template <typename T>
