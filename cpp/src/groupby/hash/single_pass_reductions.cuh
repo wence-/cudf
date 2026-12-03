@@ -45,12 +45,6 @@
 
 namespace cudf::groupby::detail::hash {
 
-template <typename T>
-value_accessor<T> reduction_context::accessor() const
-{
-  return value_accessor<T>{d_values};
-}
-
 /// Splits the reduced state of a product into its components. For a state with validity these
 /// are the value and whether any of the reduced rows was valid, so that a nullable aggregation
 /// and its null mask come out of one pass.

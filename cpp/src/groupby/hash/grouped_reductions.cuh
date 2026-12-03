@@ -6,9 +6,9 @@
 #pragma once
 
 #include "compute_single_pass_aggs.hpp"
-#include "groupby/common/value_accessor.cuh"
 
 #include <cudf/detail/aggregation/algebra/concepts.cuh>
+#include <cudf/detail/column_value_accessor.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
@@ -110,7 +110,7 @@ struct operator_monoid : block_reduce_hint<Op> {
 template <typename Source>
 struct grouped_value_fn {
   size_type const* grouped_rows;
-  value_accessor<Source> value;
+  cudf::detail::column_value_accessor<Source> value;
   bool has_nulls;
 
   __device__ cudf::detail::value_and_validity<Source> operator()(size_type position) const
@@ -131,7 +131,7 @@ struct grouped_value_fn {
 template <algebra::monoid Leaf>
 struct grouped_state_fn {
   size_type const* grouped_rows;
-  value_accessor<typename Leaf::value_type> value;
+  cudf::detail::column_value_accessor<typename Leaf::value_type> value;
   typename Leaf::state_type null_state;  ///< The identity of the leaf
   bool has_nulls;
   Leaf leaf;

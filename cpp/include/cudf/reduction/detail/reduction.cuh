@@ -8,10 +8,10 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/aggregation/algebra/concepts.cuh>
+#include <cudf/detail/column_value_accessor.cuh>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
-#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction/detail/reduction_policy.cuh>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
@@ -48,45 +48,14 @@ namespace detail {
  */
 template <algebra::monoid Leaf>
 struct row_state_fn {
-  column_device_view col;
-  void const* indices;  ///< The indices of the rows of a dictionary column
-  void const* keys;     ///< The keys of a dictionary column whose keys have fixed width
-  type_id index_type;   ///< The type of `indices`, EMPTY if `col` is not a dictionary column
-  bool has_nulls;       ///< Whether any row of `col` is null
+  cudf::detail::column_value_accessor<typename Leaf::value_type> value;
+  bool has_nulls;  ///< Whether any row of `col` is null
   Leaf leaf;
 
   __device__ typename Leaf::state_type operator()(size_type row) const
   {
-    using T = typename Leaf::value_type;
-    if (has_nulls and not col.is_valid_nocheck(row)) { return leaf.identity(); }
-    return leaf.lift(index_type == type_id::EMPTY ? col.element<T>(row) : key<T>(row));
-  }
-
- private:
-  /**
-   * @brief The key of a row of a dictionary column
-   *
-   * It reads the indices and fixed-width keys through pointers rather than through the
-   * child columns: a reduction reads its input in many places, and the lookup through
-   * `element<dictionary32>`, which dispatches over every column type, compiled into each
-   * of them doubles the time to compile a reduction.
-   */
-  template <typename T>
-  [[nodiscard]] __device__ T key(size_type row) const
-  {
-    auto const index = [&]() -> size_type {
-      switch (index_type) {
-        case type_id::INT8: return static_cast<int8_t const*>(indices)[row];
-        case type_id::INT16: return static_cast<int16_t const*>(indices)[row];
-        case type_id::INT32: return static_cast<int32_t const*>(indices)[row];
-        default: return static_cast<size_type>(static_cast<int64_t const*>(indices)[row]);
-      }
-    }();
-    if constexpr (cudf::is_fixed_width<T>()) {
-      return static_cast<T const*>(keys)[index];
-    } else {
-      return col.child(dictionary_column_view::keys_column_index).template element<T>(index);
-    }
+    if (has_nulls and not value.col.is_valid_nocheck(row)) { return leaf.identity(); }
+    return leaf.lift(value(row));
   }
 };
 
@@ -107,22 +76,9 @@ auto make_row_state_iterator(column_view const& col,
                              column_device_view const& d_col,
                              Leaf const& leaf)
 {
-  if (not cudf::is_dictionary(col.type())) {
-    return cudf::detail::make_counting_transform_iterator(
-      size_type{0},
-      row_state_fn<Leaf>{d_col, nullptr, nullptr, type_id::EMPTY, col.has_nulls(), leaf});
-  }
-  auto const dictionary = dictionary_column_view(col);
-  auto const indices    = dictionary.get_indices_annotated();  // sliced as `col` is
-  auto const keys       = dictionary.keys();
   return cudf::detail::make_counting_transform_iterator(
     size_type{0},
-    row_state_fn<Leaf>{d_col,
-                       indices.head<uint8_t>() + indices.offset() * cudf::size_of(indices.type()),
-                       cudf::is_fixed_width(keys.type())
-                         ? keys.head<uint8_t>() + keys.offset() * cudf::size_of(keys.type())
-                         : nullptr,
-                       indices.type().id(),
+    row_state_fn<Leaf>{cudf::detail::column_value_accessor<typename Leaf::value_type>{col, d_col},
                        col.has_nulls(),
                        leaf});
 }

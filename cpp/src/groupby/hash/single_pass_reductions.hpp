@@ -7,12 +7,12 @@
 
 #include "compute_single_pass_aggs.hpp"
 #include "groupby/common/utils.hpp"
-#include "groupby/common/value_accessor.cuh"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/column_value_accessor.cuh>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -57,7 +57,10 @@ struct reduction_context {
   bool nullable;  ///< Whether the result carries a null mask
 
   template <typename T>
-  value_accessor<T> accessor() const;
+  cudf::detail::column_value_accessor<T> accessor() const
+  {
+    return cudf::detail::column_value_accessor<T>{values, d_values};
+  }
 };
 
 // Statistical state reduction produces both outputs, with independent resource placement.

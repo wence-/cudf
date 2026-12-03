@@ -159,7 +159,7 @@ template <typename T>
 CUDF_KERNEL void __launch_bounds__(partial_aggregation_block_size)
   aggregate_warp_kernel(size_type num_rows,
                         size_type const* targets,
-                        detail::value_accessor<hash::rep_type_t<T>> values,
+                        cudf::detail::column_value_accessor<hash::rep_type_t<T>> values,
                         bool has_nulls,
                         aggregation_columns outputs)
 {
@@ -221,7 +221,7 @@ struct aggregation_dispatch {
     aggregate_warp_kernel<T><<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
       num_rows,
       targets.data(),
-      detail::value_accessor<hash::rep_type_t<T>>{*values},
+      cudf::detail::column_value_accessor<hash::rep_type_t<T>>{input, *values},
       input.has_nulls(),
       outputs);
     CUDF_CUDA_TRY(cudaGetLastError());

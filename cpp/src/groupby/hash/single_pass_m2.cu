@@ -50,9 +50,7 @@ struct m2_dispatch {
     if constexpr (cudf::is_numeric<T>() && !cudf::is_fixed_point<T>()) {
       // A thread folds single values into its state; collective reductions combine states.
       auto const values = cudf::detail::make_counting_transform_iterator(
-        0,
-        grouped_value_fn<T>{
-          ctx.grouped.rows.data(), value_accessor<T>{ctx.d_values}, ctx.values.has_nulls()});
+        0, grouped_value_fn<T>{ctx.grouped.rows.data(), ctx.accessor<T>(), ctx.values.has_nulls()});
       auto const output =
         cuda::transform_output_iterator{cuda::make_zip_iterator(m2, count), split_m2<CountT>{}};
       reduce_groups(ctx.grouped, values, output, m2_leaf<T, CountT>{}, stream, mr);
