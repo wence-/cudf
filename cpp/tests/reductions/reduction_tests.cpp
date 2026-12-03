@@ -1087,16 +1087,18 @@ TYPED_TEST(ReductionMultiStepErrorCheck, ErrorHandling)
 
   auto evaluate = [&](cudf::data_type dtype) mutable {
     bool expect_succeed = is_input_acceptable & is_supported_outdtype(dtype);
-    auto const ddof     = 1;
-    auto var_agg        = cudf::make_variance_aggregation<reduce_aggregation>(ddof);
-    auto std_agg        = cudf::make_std_aggregation<reduce_aggregation>(ddof);
+    bool expect_mean_succeed =
+      expect_succeed || (cudf::is_duration<T>() && dtype == cudf::data_type{cudf::type_to_id<T>()});
+    auto const ddof = 1;
+    auto var_agg    = cudf::make_variance_aggregation<reduce_aggregation>(ddof);
+    auto std_agg    = cudf::make_std_aggregation<reduce_aggregation>(ddof);
     this->reduction_error_check(
-      col, expect_succeed, *cudf::make_mean_aggregation<reduce_aggregation>(), dtype);
+      col, expect_mean_succeed, *cudf::make_mean_aggregation<reduce_aggregation>(), dtype);
     this->reduction_error_check(col, expect_succeed, *var_agg, dtype);
     this->reduction_error_check(col, expect_succeed, *std_agg, dtype);
 
     this->reduction_error_check(
-      col_nulls, expect_succeed, *cudf::make_mean_aggregation<reduce_aggregation>(), dtype);
+      col_nulls, expect_mean_succeed, *cudf::make_mean_aggregation<reduce_aggregation>(), dtype);
     this->reduction_error_check(col_nulls, expect_succeed, *var_agg, dtype);
     this->reduction_error_check(col_nulls, expect_succeed, *std_agg, dtype);
     return;
@@ -4370,6 +4372,53 @@ TEST_F(ReductionIsValidTest, IsValidAggregation)
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::LEAD));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::M2));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::MERGE_M2));
+
+  auto const duration_type = cudf::data_type{cudf::type_id::DURATION_SECONDS};
+  EXPECT_TRUE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::SUM));
+  EXPECT_TRUE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::MEAN));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::PRODUCT));
+  EXPECT_FALSE(
+    cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::SUM_OF_SQUARES));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::VARIANCE));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(decimal_type, cudf::aggregation::BITWISE_AGG));
+}
+
+TEST_F(ReductionDtypeTest, DurationSumAndMean)
+{
+  using D          = cudf::duration_s;
+  auto const dtype = cudf::data_type{cudf::type_id::DURATION_SECONDS};
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<D, int64_t>({10, 20, 30, 40}, {true, true, false, true});
+
+  auto const sum_res = cudf::reduce(col, *cudf::make_sum_aggregation<reduce_aggregation>(), dtype);
+  EXPECT_TRUE(sum_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::duration_scalar<D> const&>(*sum_res).value(), D{70});
+
+  auto const mean_res =
+    cudf::reduce(col, *cudf::make_mean_aggregation<reduce_aggregation>(), dtype);
+  EXPECT_TRUE(mean_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::duration_scalar<D> const&>(*mean_res).value(), D{23});
+}
+
+TEST_F(ReductionDtypeTest, LeafInitialValues)
+{
+  auto const dtype = cudf::data_type{cudf::type_id::INT32};
+  auto const col   = cudf::test::fixed_width_column_wrapper<int32_t>{2, 3, 4};
+
+  auto const init_sos = cudf::make_fixed_width_scalar<int32_t>(10);
+  auto const sos_res  = cudf::reduce(
+    col, *cudf::make_sum_of_squares_aggregation<reduce_aggregation>(), dtype, *init_sos);
+  EXPECT_TRUE(sos_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int32_t> const&>(*sos_res).value(), 39);
+
+  auto const init_bit = cudf::make_fixed_width_scalar<int32_t>(0x10);
+  auto const bit_res =
+    cudf::reduce(col,
+                 *cudf::make_bitwise_aggregation<reduce_aggregation>(cudf::bitwise_op::OR),
+                 dtype,
+                 *init_bit);
+  EXPECT_TRUE(bit_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int32_t> const&>(*bit_res).value(), 0x10 | 2 | 3 | 4);
 }
 
 CUDF_TEST_PROGRAM_MAIN()

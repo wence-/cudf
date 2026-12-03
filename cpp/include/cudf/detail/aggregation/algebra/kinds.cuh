@@ -155,4 +155,18 @@ template <cudf::aggregation::Kind K, typename Source, typename State>
 concept supported_leaf =
   supported<K, Source, State> and finalizes_to_state<algebra_for_t<K, Source, State>>;
 
+/// Whether aggregation kind `K` is defined for `Source` elements in at least one standard state
+/// type (the source type itself, `bool`, or `double`).
+template <cudf::aggregation::Kind K, typename Source>
+concept supported_for =
+  supported<K, Source, Source> or supported<K, Source, bool> or supported<K, Source, double>;
+
+/// Whether aggregation kind `K` has an entry in `algebra_for`.
+template <cudf::aggregation::Kind K>
+concept has_algebra = supported_for<K, int32_t>;
+
+/// Whether aggregation kind `K` is a leaf (result equals state) in `algebra_for`.
+template <cudf::aggregation::Kind K>
+concept is_leaf_kind = supported_leaf<K, int32_t, int32_t> or supported_leaf<K, int32_t, bool>;
+
 }  // namespace cudf::detail::algebra

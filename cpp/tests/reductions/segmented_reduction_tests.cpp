@@ -1608,4 +1608,35 @@ TEST_F(SegmentedReductionStringTest, MinMaxSlicedInput)
   }
 }
 
+TEST_F(SegmentedReductionTestUntyped, DurationSumAndMean)
+{
+  using D          = cudf::duration_s;
+  auto const dtype = cudf::data_type{cudf::type_id::DURATION_SECONDS};
+  auto const input = cudf::test::fixed_width_column_wrapper<D, int64_t>(
+    {10, 20, 30, 40, 50}, {true, true, false, true, true});
+  auto const offsets   = std::vector<cudf::size_type>{0, 2, 3, 5};
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
+    offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  auto const sum_res =
+    cudf::segmented_reduce(input,
+                           d_offsets,
+                           *cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>(),
+                           dtype,
+                           cudf::null_policy::EXCLUDE);
+  auto const expected_sum =
+    cudf::test::fixed_width_column_wrapper<D, int64_t>({30, 0, 90}, {true, false, true});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*sum_res, expected_sum);
+
+  auto const mean_res =
+    cudf::segmented_reduce(input,
+                           d_offsets,
+                           *cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>(),
+                           dtype,
+                           cudf::null_policy::EXCLUDE);
+  auto const expected_mean =
+    cudf::test::fixed_width_column_wrapper<D, int64_t>({15, 0, 45}, {true, false, true});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*mean_res, expected_mean);
+}
+
 #undef XXX

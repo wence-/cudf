@@ -98,13 +98,16 @@ struct segmented_kind_reduction_fn {
     template <typename ResultType>
     [[nodiscard]] std::unique_ptr<column> operator()() const
     {
-      if constexpr (not cudf::concepts::arithmetic<ResultType>) {
-        CUDF_FAIL("Unsupported output data type");
-      } else if constexpr (algebra::supported_leaf<K, ElementType, ResultType>) {
+      if constexpr (cudf::concepts::arithmetic<ResultType> and
+                    algebra::supported_leaf<K, ElementType, ResultType>) {
         return self.template reduce_leaf<ElementType, ResultType>();
-      } else if constexpr (cuda::std::floating_point<ResultType> and
-                           algebra::supported<K, ElementType, ResultType>) {
-        // An aggregation that finalizes its state is reduced to floating-point results only.
+      } else if constexpr (algebra::supported<K, ElementType, ResultType> and
+                           not algebra::supported_leaf<K, ElementType, ResultType> and
+                           (cuda::std::floating_point<ResultType> or
+                            (cudf::concepts::duration<ElementType> and
+                             cuda::std::same_as<ElementType, ResultType>))) {
+        // An aggregation that finalizes its state is reduced to floating-point results,
+        // or to the input duration type for duration MEAN.
         auto const aggregation =
           algebra::from_request<algebra::algebra_for_t<K, ElementType, ResultType>>(self.agg);
         if constexpr (requires { aggregation.ddof; }) {
@@ -121,19 +124,20 @@ struct segmented_kind_reduction_fn {
   template <typename ElementType>
   [[nodiscard]] std::unique_ptr<column> operator()() const
   {
-    if constexpr (not is_reduced_type<ElementType>(K) or not cudf::is_fixed_width<ElementType>() or
-                  cudf::is_dictionary<ElementType>()) {
+    if constexpr (not cudf::is_fixed_width<ElementType>()) {
       CUDF_FAIL("Reduction operator not supported for this type");
     } else if constexpr (cudf::is_fixed_point<ElementType>()) {
-      if constexpr (algebra::supported_leaf<K,
-                                            device_storage_type_t<ElementType>,
-                                            device_storage_type_t<ElementType>>) {
+      using Rep = device_storage_type_t<ElementType>;
+      if constexpr (algebra::supported_leaf<K, Rep, Rep> and
+                    algebra::supported_leaf<K, double, double>) {
         CUDF_EXPECTS(output_dtype == col.type(), "Output type must be same as input column type.");
         return simple::detail::fixed_point_segmented_reduction<ElementType, K>(
           col, offsets, null_handling, init, stream, mr);
       } else {
         CUDF_FAIL("Reduction operator not supported for this type");
       }
+    } else if constexpr (not algebra::supported_for<K, ElementType>) {
+      CUDF_FAIL("Reduction operator not supported for this type");
     } else {
       if constexpr (algebra::supported_leaf<K, ElementType, ElementType>) {
         if (output_dtype.id() == cudf::type_to_id<ElementType>()) {

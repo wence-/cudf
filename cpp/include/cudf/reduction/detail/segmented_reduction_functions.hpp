@@ -20,8 +20,8 @@ namespace cudf {
 namespace reduction::detail {
 
 /**
- * @brief Reduces each segment of a column with aggregation kind `K`, one of the kinds
- * that `reduced_types_of` names other than BITWISE_AGG
+ * @brief Reduces each segment of a column with aggregation kind `K`, one of the kinds with
+ * an entry in `cudf::detail::algebra::algebra_for` other than BITWISE_AGG
  *
  * The result of an empty segment is null.
  *

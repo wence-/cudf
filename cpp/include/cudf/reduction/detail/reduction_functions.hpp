@@ -20,61 +20,10 @@
 
 namespace cudf {
 namespace reduction::detail {
-/// The element types that reduce and segmented reduce accept for an aggregation kind
-enum class reduced_types : int8_t {
-  NONE,                   ///< The kind is not reduced with `reduce_kind`
-  ARITHMETIC,             ///< Numeric and boolean types
-  ARITHMETIC_OR_DECIMAL,  ///< Numeric, boolean and fixed-point types
-  INTEGRAL,               ///< Integer and boolean types
-  ANY                     ///< Any type its struct in `cudf::detail::algebra` is defined for
-};
 
 /**
- * @brief The element types that `reduce_kind` and `segmented_reduce_kind` accept for
- * aggregation kind `k`, `reduced_types::NONE` for a kind they do not reduce.
- *
- * These kinds are reduced with their struct in `cudf::detail::algebra`.
- *
- * TODO: The types accepted here are fewer than that struct is defined for (it sums
- * durations, which a grouped SUM accepts), because they are the types these two
- * reductions have always accepted. Once they agree this function is the `supported`
- * concept of the algebra.
- */
-constexpr reduced_types reduced_types_of(aggregation::Kind k)
-{
-  switch (k) {
-    case aggregation::SUM:
-    case aggregation::PRODUCT:
-    case aggregation::SUM_OF_SQUARES: return reduced_types::ARITHMETIC_OR_DECIMAL;
-    case aggregation::MIN:
-    case aggregation::MAX: return reduced_types::ANY;
-    case aggregation::ANY:
-    case aggregation::ALL:
-    case aggregation::MEAN:
-    case aggregation::VARIANCE:
-    case aggregation::STD: return reduced_types::ARITHMETIC;
-    case aggregation::BITWISE_AGG: return reduced_types::INTEGRAL;
-    default: return reduced_types::NONE;
-  }
-}
-
-/// Whether `reduce_kind` and `segmented_reduce_kind` accept `Source` elements for kind `k`
-template <typename Source>
-constexpr bool is_reduced_type(aggregation::Kind k)
-{
-  switch (reduced_types_of(k)) {
-    case reduced_types::ARITHMETIC: return cudf::concepts::arithmetic<Source>;
-    case reduced_types::ARITHMETIC_OR_DECIMAL:
-      return cudf::concepts::arithmetic<Source> or cudf::concepts::fixed_point<Source>;
-    case reduced_types::INTEGRAL: return cuda::std::integral<Source>;
-    case reduced_types::ANY: return true;
-    default: return false;
-  }
-}
-
-/**
- * @brief Reduces a column with aggregation kind `K`, one of the kinds that
- * `reduced_types_of` names
+ * @brief Reduces a column with aggregation kind `K`, one of the kinds with an entry in
+ * `cudf::detail::algebra::algebra_for`
  *
  * The result is null if no element of the column is valid, or if the valid elements are
  * too few for the aggregation (a variance of fewer than `ddof + 1` elements).

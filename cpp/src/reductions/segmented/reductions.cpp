@@ -6,6 +6,7 @@
 #include <cudf/aggregation/host_udf.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra/kinds.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/detail/segmented_reduction_functions.hpp>
@@ -63,7 +64,7 @@ struct segmented_reduce_dispatch_functor {
   {
     // The kinds reduced with their struct in `cudf::detail::algebra`. There is no segmented
     // bitwise reduction.
-    if constexpr (reduced_types_of(k) != reduced_types::NONE and k != aggregation::BITWISE_AGG) {
+    if constexpr (cudf::detail::algebra::has_algebra<k> and k != aggregation::BITWISE_AGG) {
       return segmented_reduce_kind<k>(
         col, offsets, output_dtype, null_handling, init, agg, stream, mr);
     }
@@ -83,6 +84,15 @@ struct segmented_reduce_dispatch_functor {
   }
 };
 
+struct supports_init_fn {
+  template <cudf::aggregation::Kind k>
+  [[nodiscard]] constexpr bool operator()() const
+  {
+    return (cudf::detail::algebra::is_leaf_kind<k> and k != aggregation::BITWISE_AGG) or
+           k == aggregation::HOST_UDF;
+  }
+};
+
 std::unique_ptr<column> segmented_reduce(column_view const& segmented_values,
                                          device_span<size_type const> offsets,
                                          segmented_reduce_aggregation const& agg,
@@ -95,13 +105,8 @@ std::unique_ptr<column> segmented_reduce(column_view const& segmented_values,
   CUDF_EXPECTS(!init.has_value() || cudf::have_same_types(segmented_values, init.value().get()),
                "column and initial value must be the same type",
                cudf::data_type_error);
-  if (init.has_value() && !(agg.kind == aggregation::SUM || agg.kind == aggregation::PRODUCT ||
-                            agg.kind == aggregation::MIN || agg.kind == aggregation::MAX ||
-                            agg.kind == aggregation::ANY || agg.kind == aggregation::ALL ||
-                            agg.kind == aggregation::HOST_UDF)) {
-    CUDF_FAIL(
-      "Initial value is only supported for SUM, PRODUCT, MIN, MAX, ANY, ALL, and HOST_UDF "
-      "aggregation types");
+  if (init.has_value() && !cudf::detail::aggregation_dispatcher(agg.kind, supports_init_fn{})) {
+    CUDF_FAIL("Initial value is not supported for this aggregation type");
   }
 
   if (segmented_values.is_empty() && offsets.empty()) {

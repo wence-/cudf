@@ -8,6 +8,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/aggregation/algebra/kinds.cuh>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/tdigest/tdigest.hpp>
@@ -89,9 +90,24 @@ struct reduction_function : public base_reduction_function {
   [[nodiscard]] bool is_valid() const noexcept { return false; }
 };
 
+/// Whether `reduce_kind<k>` supports `Source` elements.
+template <typename Source, aggregation::Kind k>
+constexpr bool is_algebra_reduced()
+{
+  if constexpr (cudf::concepts::fixed_point<Source>) {
+    using Rep = device_storage_type_t<Source>;
+    return cudf::detail::algebra::supported_leaf<k, Rep, Rep> and
+           cudf::detail::algebra::supported_leaf<k, double, double>;
+  } else if constexpr (cudf::concepts::nested<Source>) {
+    return k == aggregation::MIN or k == aggregation::MAX;
+  } else {
+    return cudf::detail::algebra::supported_for<k, Source>;
+  }
+}
+
 /// The kinds reduced with their struct in `cudf::detail::algebra`
 template <typename Source, aggregation::Kind k>
-  requires(is_reduced_type<Source>(k))
+  requires(is_algebra_reduced<Source, k>())
 struct reduction_function<Source, k> : public base_reduction_function {
   [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
   {
@@ -379,6 +395,15 @@ struct reduction_functions_is_valid {
   }
 };
 
+struct supports_init_fn {
+  template <cudf::aggregation::Kind k>
+  [[nodiscard]] constexpr bool operator()() const
+  {
+    return cudf::detail::algebra::is_leaf_kind<k> or k == aggregation::SUM_OVERFLOW or
+           k == aggregation::HOST_UDF;
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<scalar> reduce(column_view const& col,
@@ -391,14 +416,8 @@ std::unique_ptr<scalar> reduce(column_view const& col,
   CUDF_EXPECTS(!init.has_value() || cudf::have_same_types(col, init.value().get()),
                "column and initial value must be the same type",
                cudf::data_type_error);
-  if (init.has_value() && !(agg.kind == aggregation::SUM || agg.kind == aggregation::SUM_OVERFLOW ||
-                            agg.kind == aggregation::PRODUCT || agg.kind == aggregation::MIN ||
-                            agg.kind == aggregation::MAX || agg.kind == aggregation::ANY ||
-                            agg.kind == aggregation::ALL || agg.kind == aggregation::HOST_UDF)) {
-    CUDF_FAIL(
-      "Initial value is only supported for SUM, SUM_OVERFLOW, PRODUCT, MIN, MAX, ANY, ALL, "
-      "and HOST_UDF aggregation types",
-      std::invalid_argument);
+  if (init.has_value() && !cudf::detail::aggregation_dispatcher(agg.kind, supports_init_fn{})) {
+    CUDF_FAIL("Initial value is not supported for this aggregation type", std::invalid_argument);
   }
 
   auto const dt =
