@@ -128,8 +128,7 @@ struct segmented_kind_reduction_fn {
       CUDF_FAIL("Reduction operator not supported for this type");
     } else if constexpr (cudf::is_fixed_point<ElementType>()) {
       using Rep = device_storage_type_t<ElementType>;
-      if constexpr (algebra::supported_leaf<K, Rep, Rep> and
-                    algebra::supported_leaf<K, double, double>) {
+      if constexpr (algebra::supports_fixed_point<K> and algebra::supported_leaf<K, Rep, Rep>) {
         CUDF_EXPECTS(output_dtype == col.type(), "Output type must be same as input column type.");
         return simple::detail::fixed_point_segmented_reduction<ElementType, K>(
           col, offsets, null_handling, init, stream, mr);

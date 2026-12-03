@@ -13,9 +13,11 @@
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/aggregation/algebra/monoids.cuh>
+#include <cudf/utilities/concepts.hpp>
 
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
+#include <cuda/std/type_traits>
 
 namespace cudf::detail::algebra {
 
@@ -86,6 +88,102 @@ struct standard_deviation {
 // ---------------------------------------------------------------------------------------
 // The map from aggregation kinds
 
+namespace impl {
+/// A leaf kind whose state type is chosen by the consumer (defaulting to `Source`).
+template <template <typename, typename> typename Leaf, bool FixedPoint = false>
+struct open_leaf_kind {
+  static constexpr bool is_leaf              = true;
+  static constexpr bool supports_fixed_point = FixedPoint;
+
+  template <typename Source>
+  using default_state = Source;
+
+  template <typename Source, typename State>
+  using algebra_type = Leaf<Source, State>;
+};
+
+/// A leaf kind whose state type is fixed to `Source`.
+template <template <typename, typename> typename Leaf, bool FixedPoint = false>
+struct same_state_leaf_kind {
+  static constexpr bool is_leaf              = true;
+  static constexpr bool supports_fixed_point = FixedPoint;
+
+  template <typename Source>
+  using default_state = Source;
+
+  template <typename Source, cuda::std::same_as<Source> State>
+  using algebra_type = Leaf<Source, State>;
+};
+
+/// A leaf kind whose state type is fixed to `FixedState` regardless of `Source`.
+template <template <typename, typename> typename Leaf, typename FixedState>
+struct fixed_state_leaf_kind {
+  static constexpr bool is_leaf              = true;
+  static constexpr bool supports_fixed_point = false;
+
+  template <typename Source>
+  using default_state = FixedState;
+
+  template <typename Source, cuda::std::same_as<FixedState> State>
+  using algebra_type = Leaf<Source, State>;
+};
+
+/// A compound aggregation kind that finalizes its leaf state to a result.
+template <template <typename, typename> typename Aggregation,
+          template <typename> typename DefaultResult>
+struct compound_kind {
+  static constexpr bool is_leaf              = false;
+  static constexpr bool supports_fixed_point = false;
+
+  template <typename Source>
+  using default_state = DefaultResult<Source>;
+
+  template <typename Source, typename State>
+  using algebra_type = Aggregation<Source, State>;
+};
+
+template <typename Source>
+using floating_result = double;
+
+template <typename Source>
+using mean_result = cuda::std::conditional_t<cudf::concepts::duration<Source>, Source, double>;
+}  // namespace impl
+
+/**
+ * @brief Descriptor for an aggregation kind in the state algebra.
+ *
+ * Specialized once per algebra-backed `cudf::aggregation::Kind`. `algebra_for`, `has_algebra`,
+ * `is_leaf_kind`, `supports_fixed_point`, and `supported_for` are all derived from this table.
+ */
+template <cudf::aggregation::Kind K>
+struct kind_traits {};
+
+// clang-format off
+template <> struct kind_traits<cudf::aggregation::SUM>            : impl::open_leaf_kind<sum, true> {};
+template <> struct kind_traits<cudf::aggregation::PRODUCT>        : impl::open_leaf_kind<product, true> {};
+template <> struct kind_traits<cudf::aggregation::MIN>            : impl::same_state_leaf_kind<min, true> {};
+template <> struct kind_traits<cudf::aggregation::MAX>            : impl::same_state_leaf_kind<max, true> {};
+template <> struct kind_traits<cudf::aggregation::ANY>            : impl::fixed_state_leaf_kind<max, bool> {};
+template <> struct kind_traits<cudf::aggregation::ALL>            : impl::fixed_state_leaf_kind<min, bool> {};
+template <> struct kind_traits<cudf::aggregation::SUM_OF_SQUARES> : impl::open_leaf_kind<sum_of_squares, true> {};
+template <> struct kind_traits<cudf::aggregation::MEAN>           : impl::compound_kind<mean, impl::mean_result> {};
+template <> struct kind_traits<cudf::aggregation::VARIANCE>       : impl::compound_kind<variance, impl::floating_result> {};
+template <> struct kind_traits<cudf::aggregation::STD>            : impl::compound_kind<standard_deviation, impl::floating_result> {};
+template <> struct kind_traits<cudf::aggregation::BITWISE_AGG>    : impl::same_state_leaf_kind<bitwise, false> {};
+// clang-format on
+
+/// Whether aggregation kind `K` has an entry in `kind_traits`.
+template <cudf::aggregation::Kind K>
+concept has_algebra = requires { kind_traits<K>::is_leaf; };
+
+/// Whether aggregation kind `K` is a leaf (result equals state) in the algebra.
+template <cudf::aggregation::Kind K>
+concept is_leaf_kind = has_algebra<K> and kind_traits<K>::is_leaf;
+
+/// Whether aggregation kind `K` supports fixed-point inputs (accumulated via their storage type).
+template <cudf::aggregation::Kind K>
+concept supports_fixed_point = has_algebra<K> and kind_traits<K>::supports_fixed_point;
+
 /**
  * @brief The struct for an aggregation kind over `Source` elements, accumulated in
  * `State`.
@@ -100,44 +198,14 @@ struct standard_deviation {
  * that.
  */
 template <cudf::aggregation::Kind K, typename Source, typename State>
-struct algebra_for;
+struct algebra_for {};
 
-namespace impl {
-// Has a member `type` only if `Algebra<Source, State>` satisfies the constraints of `Algebra`.
-template <template <typename, typename> typename Algebra, typename Source, typename State>
-struct instance_of {};
-
-template <template <typename, typename> typename Algebra, typename Source, typename State>
-  requires requires { typename Algebra<Source, State>; }
-struct instance_of<Algebra, Source, State> {
-  using type = Algebra<Source, State>;
+template <cudf::aggregation::Kind K, typename Source, typename State>
+  requires has_algebra<K> and
+           requires { typename kind_traits<K>::template algebra_type<Source, State>; }
+struct algebra_for<K, Source, State> {
+  using type = typename kind_traits<K>::template algebra_type<Source, State>;
 };
-}  // namespace impl
-
-// clang-format off
-template <typename Source, typename State>
-struct algebra_for<cudf::aggregation::SUM, Source, State> : impl::instance_of<sum, Source, State> {};
-template <typename Source, typename State>
-struct algebra_for<cudf::aggregation::PRODUCT, Source, State> : impl::instance_of<product, Source, State> {};
-template <typename Source, cuda::std::same_as<Source> State>
-struct algebra_for<cudf::aggregation::MIN, Source, State> : impl::instance_of<min, Source, State> {};
-template <typename Source, cuda::std::same_as<Source> State>
-struct algebra_for<cudf::aggregation::MAX, Source, State> : impl::instance_of<max, Source, State> {};
-template <typename Source, cuda::std::same_as<bool> State>
-struct algebra_for<cudf::aggregation::ANY, Source, State> : impl::instance_of<max, Source, State> {};
-template <typename Source, cuda::std::same_as<bool> State>
-struct algebra_for<cudf::aggregation::ALL, Source, State> : impl::instance_of<min, Source, State> {};
-template <typename Source, typename State>
-struct algebra_for<cudf::aggregation::SUM_OF_SQUARES, Source, State> : impl::instance_of<sum_of_squares, Source, State> {};
-template <typename Source, typename State>
-struct algebra_for<cudf::aggregation::MEAN, Source, State> : impl::instance_of<mean, Source, State> {};
-template <typename Source, typename State>
-struct algebra_for<cudf::aggregation::VARIANCE, Source, State> : impl::instance_of<variance, Source, State> {};
-template <typename Source, typename State>
-struct algebra_for<cudf::aggregation::STD, Source, State> : impl::instance_of<standard_deviation, Source, State> {};
-template <typename Source, cuda::std::same_as<Source> State>
-struct algebra_for<cudf::aggregation::BITWISE_AGG, Source, State> : impl::instance_of<bitwise, Source, State> {};
-// clang-format on
 
 template <cudf::aggregation::Kind K, typename Source, typename State>
 using algebra_for_t = typename algebra_for<K, Source, State>::type;
@@ -155,18 +223,9 @@ template <cudf::aggregation::Kind K, typename Source, typename State>
 concept supported_leaf =
   supported<K, Source, State> and finalizes_to_state<algebra_for_t<K, Source, State>>;
 
-/// Whether aggregation kind `K` is defined for `Source` elements in at least one standard state
-/// type (the source type itself, `bool`, or `double`).
+/// Whether aggregation kind `K` is defined for `Source` elements in its default state type.
 template <cudf::aggregation::Kind K, typename Source>
 concept supported_for =
-  supported<K, Source, Source> or supported<K, Source, bool> or supported<K, Source, double>;
-
-/// Whether aggregation kind `K` has an entry in `algebra_for`.
-template <cudf::aggregation::Kind K>
-concept has_algebra = supported_for<K, int32_t>;
-
-/// Whether aggregation kind `K` is a leaf (result equals state) in `algebra_for`.
-template <cudf::aggregation::Kind K>
-concept is_leaf_kind = supported_leaf<K, int32_t, int32_t> or supported_leaf<K, int32_t, bool>;
+  has_algebra<K> and supported<K, Source, typename kind_traits<K>::template default_state<Source>>;
 
 }  // namespace cudf::detail::algebra

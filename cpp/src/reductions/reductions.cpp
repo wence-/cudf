@@ -96,8 +96,8 @@ constexpr bool is_algebra_reduced()
 {
   if constexpr (cudf::concepts::fixed_point<Source>) {
     using Rep = device_storage_type_t<Source>;
-    return cudf::detail::algebra::supported_leaf<k, Rep, Rep> and
-           cudf::detail::algebra::supported_leaf<k, double, double>;
+    return cudf::detail::algebra::supports_fixed_point<k> and
+           cudf::detail::algebra::supported_leaf<k, Rep, Rep>;
   } else if constexpr (cudf::concepts::nested<Source>) {
     return k == aggregation::MIN or k == aggregation::MAX;
   } else {

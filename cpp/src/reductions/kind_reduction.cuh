@@ -124,8 +124,7 @@ struct kind_reduction_fn {
   {
     if constexpr (cudf::is_fixed_point<ElementType>()) {
       using Rep = device_storage_type_t<ElementType>;
-      if constexpr (algebra::supported_leaf<K, Rep, Rep> and
-                    algebra::supported_leaf<K, double, double>) {
+      if constexpr (algebra::supports_fixed_point<K> and algebra::supported_leaf<K, Rep, Rep>) {
         CUDF_EXPECTS(output_dtype == element_type,
                      "Output type must be same as input column type.");
         return simple::detail::fixed_point_reduction<ElementType, K>(col, init, stream, mr);
