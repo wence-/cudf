@@ -89,12 +89,19 @@ struct reduction_function : public base_reduction_function {
   [[nodiscard]] bool is_valid() const noexcept { return false; }
 };
 
-template <typename Source>
-  requires(cudf::concepts::arithmetic<Source> or cudf::concepts::fixed_point<Source>)
-struct reduction_function<Source, cudf::aggregation::SUM> : public base_reduction_function {
+/// The kinds reduced with their struct in `cudf::detail::algebra`
+template <typename Source, aggregation::Kind k>
+  requires(is_reduced_type<Source>(k))
+struct reduction_function<Source, k> : public base_reduction_function {
   [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
   {
-    return sum(params.col, params.output_dtype, params.init, params.stream, params.mr);
+    return reduce_kind<k>(
+      params.col, params.output_dtype, params.init, params.agg, params.stream, params.mr);
+  }
+  /// The kind decides its result for a column without a valid element: ANY is false, not null
+  [[nodiscard]] std::unique_ptr<scalar> reduce_no_data(reduction_parameters const& params) const
+  {
+    return reduce(params);
   }
 };
 
@@ -108,31 +115,6 @@ struct reduction_function<Source, cudf::aggregation::SUM_OVERFLOW>
   [[nodiscard]] std::unique_ptr<scalar> reduce_no_data(reduction_parameters const& params) const
   {
     return sum_overflow(params.col, params.output_dtype, std::nullopt, params.stream, params.mr);
-  }
-};
-
-template <typename Source>
-  requires(cudf::concepts::arithmetic<Source> or cudf::concepts::fixed_point<Source>)
-struct reduction_function<Source, cudf::aggregation::PRODUCT> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return product(params.col, params.output_dtype, params.init, params.stream, params.mr);
-  }
-};
-
-template <typename Source>
-struct reduction_function<Source, cudf::aggregation::MIN> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return min(params.col, params.output_dtype, params.init, params.stream, params.mr);
-  }
-};
-
-template <typename Source>
-struct reduction_function<Source, cudf::aggregation::MAX> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return max(params.col, params.output_dtype, params.init, params.stream, params.mr);
   }
 };
 
@@ -155,67 +137,6 @@ struct reduction_function<Source, cudf::aggregation::ARGMAX> : public base_reduc
                  "ARGMAX aggregation expects output type to be cudf::size_type",
                  cudf::data_type_error);
     return argmax(params.col, data_type{type_to_id<Source>()}, params.stream, params.mr);
-  }
-};
-
-template <cudf::concepts::arithmetic Source>
-struct reduction_function<Source, cudf::aggregation::ANY> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return any(params.col, params.output_dtype, params.init, params.stream, params.mr);
-  }
-  [[nodiscard]] std::unique_ptr<scalar> reduce_no_data(reduction_parameters const& params) const
-  {
-    return std::make_unique<numeric_scalar<bool>>(false, true, params.stream, params.mr);
-  }
-};
-
-template <cudf::concepts::arithmetic Source>
-struct reduction_function<Source, cudf::aggregation::ALL> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return all(params.col, params.output_dtype, params.init, params.stream, params.mr);
-  }
-  [[nodiscard]] std::unique_ptr<scalar> reduce_no_data(reduction_parameters const& params) const
-  {
-    return std::make_unique<numeric_scalar<bool>>(true, true, params.stream, params.mr);
-  }
-};
-
-template <typename Source>
-  requires(cudf::concepts::arithmetic<Source> or cudf::concepts::fixed_point<Source>)
-struct reduction_function<Source, cudf::aggregation::SUM_OF_SQUARES>
-  : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return sum_of_squares(params.col, params.output_dtype, params.stream, params.mr);
-  }
-};
-
-template <cudf::concepts::arithmetic Source>
-struct reduction_function<Source, cudf::aggregation::MEAN> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    return mean(params.col, params.output_dtype, params.stream, params.mr);
-  }
-};
-
-template <cudf::concepts::arithmetic Source>
-struct reduction_function<Source, cudf::aggregation::STD> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    auto std_agg = static_cast<cudf::detail::std_aggregation const&>(params.agg);
-    return standard_deviation(
-      params.col, params.output_dtype, std_agg._ddof, params.stream, params.mr);
-  }
-};
-
-template <cudf::concepts::arithmetic Source>
-struct reduction_function<Source, cudf::aggregation::VARIANCE> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    auto var_agg = static_cast<cudf::detail::var_aggregation const&>(params.agg);
-    return variance(params.col, params.output_dtype, var_agg._ddof, params.stream, params.mr);
   }
 };
 
@@ -327,15 +248,6 @@ struct reduction_function<Source, cudf::aggregation::MERGE_HISTOGRAM>
       true,
       params.stream,
       params.mr);
-  }
-};
-
-template <cuda::std::integral Source>
-struct reduction_function<Source, cudf::aggregation::BITWISE_AGG> : public base_reduction_function {
-  [[nodiscard]] std::unique_ptr<scalar> reduce(reduction_parameters const& params) const
-  {
-    auto bitwise_agg = static_cast<cudf::detail::bitwise_aggregation const&>(params.agg);
-    return bitwise_reduction(bitwise_agg.bit_op, params.col, params.stream, params.mr);
   }
 };
 

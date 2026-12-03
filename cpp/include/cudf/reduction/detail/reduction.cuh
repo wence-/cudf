@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/aggregation/algebra.cuh>
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction/detail/reduction_policy.cuh>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
@@ -34,6 +37,77 @@ namespace reduction {
 namespace algebra = cudf::detail::algebra;
 
 namespace detail {
+
+/**
+ * @brief Unary functor: the state of a leaf for a row of a column.
+ *
+ * A null row is the identity of the leaf. A row of a dictionary column is lifted from its
+ * key, so `Leaf::value_type` is the type of the keys. Whether the column has nulls and
+ * whether it is a dictionary are members and not template parameters, so that one
+ * reduction is compiled for the columns that are not read through `begin`.
+ */
+template <algebra::monoid Leaf>
+struct row_state_fn {
+  column_device_view col;
+  type_id index_type;  ///< The type of the indices of a dictionary column, EMPTY for others
+  bool has_nulls;      ///< Whether any row of `col` is null
+  Leaf leaf;
+
+  __device__ typename Leaf::state_type operator()(size_type row) const
+  {
+    using T = typename Leaf::value_type;
+    if (has_nulls and not col.is_valid_nocheck(row)) { return leaf.identity(); }
+    return leaf.lift(index_type == type_id::EMPTY ? col.element<T>(row) : key<T>(row));
+  }
+
+ private:
+  /**
+   * @brief The key of a row of a dictionary column
+   *
+   * It is not inlined: a reduction reads its input in many places, and the lookup compiled
+   * into each of them doubles the time to compile a reduction. It reads the index itself
+   * for the same reason: `element<dictionary32>` dispatches over every column type.
+   */
+  template <typename T>
+  [[nodiscard]] __device__ __noinline__ T key(size_type row) const
+  {
+    auto const indices = col.child(dictionary_column_view::indices_column_index);
+    auto const index   = row + col.offset();
+    auto const key     = [&]() -> size_type {
+      switch (index_type) {
+        case type_id::INT8: return indices.element<int8_t>(index);
+        case type_id::INT16: return indices.element<int16_t>(index);
+        case type_id::INT32: return indices.element<int32_t>(index);
+        default: return static_cast<size_type>(indices.element<int64_t>(index));
+      }
+    }();
+    return col.child(dictionary_column_view::keys_column_index).element<T>(key);
+  }
+};
+
+/**
+ * @brief An iterator over the states of a leaf for the rows of a column, for a column that
+ * has nulls or is a dictionary.
+ *
+ * A column that has no nulls and is not a dictionary is read faster through
+ * `column_device_view::begin` and `algebra::lift_fn`.
+ *
+ * @param col The column
+ * @param d_col The device view of `col`
+ * @param leaf The leaf, whose `value_type` is the type of the elements of `col`, or of
+ * its keys if it is a dictionary column
+ */
+template <algebra::monoid Leaf>
+auto make_row_state_iterator(column_view const& col,
+                             column_device_view const& d_col,
+                             Leaf const& leaf)
+{
+  auto const index_type = cudf::is_dictionary(col.type())
+                            ? dictionary_column_view(col).indices().type().id()
+                            : type_id::EMPTY;
+  return cudf::detail::make_counting_transform_iterator(
+    size_type{0}, row_state_fn<Leaf>{d_col, index_type, col.has_nulls(), leaf});
+}
 
 /**
  * @brief Combine a range of states of a leaf into one state.

@@ -37,7 +37,8 @@ namespace detail {
  * which directly compute the reduction by a single step reduction call
  *
  * @tparam Leaf The leaf of `cudf::detail::algebra` to reduce with. Its `value_type` is the
- *              input column data-type and its `state_type` the output data-type.
+ *              input column data-type, or that of the keys of a dictionary column, and
+ *              its `state_type` the output data-type.
  *
  * @param col Input column of data to reduce
  * @param init Optional initial value of the reduction
@@ -55,6 +56,9 @@ std::unique_ptr<scalar> simple_reduction(column_view const& col,
   using ElementType = typename Leaf::value_type;
   using ResultType  = typename Leaf::state_type;
 
+  CUDF_EXPECTS(!init.has_value() or !cudf::is_dictionary(col.type()),
+               "Initial value not supported for dictionary reductions");
+
   // reduction by iterator
   auto dcol = cudf::column_device_view::create(col, stream);
 
@@ -70,9 +74,8 @@ std::unique_ptr<scalar> simple_reduction(column_view const& col,
   }();
 
   auto result = [&] {
-    if (col.has_nulls()) {
-      auto it = cuda::transform_iterator(dcol->pair_begin<ElementType, true>(),
-                                         algebra::lift_fn<Leaf>{leaf});
+    if (col.has_nulls() or cudf::is_dictionary(col.type())) {
+      auto it = cudf::reduction::detail::make_row_state_iterator(col, *dcol, leaf);
       return cudf::reduction::detail::reduce(it, col.size(), leaf, initial_value, stream, mr);
     } else {
       auto it = cuda::transform_iterator(dcol->begin<ElementType>(), algebra::lift_fn<Leaf>{leaf});
@@ -88,7 +91,7 @@ std::unique_ptr<scalar> simple_reduction(column_view const& col,
 }
 
 /**
- * @brief Reduction for `sum`, `product`, `min` and `max` for decimal types
+ * @brief Reduction of decimal types with the leaf of an aggregation kind
  *
  * @tparam DecimalXX  The `decimal32`, `decimal64` or `decimal128` type
  * @tparam K          The aggregation kind
@@ -111,16 +114,9 @@ std::unique_ptr<scalar> fixed_point_reduction(
 
   auto result = simple_reduction(col, init, Leaf{}, stream, mr);
 
-  auto const scale = [&] {
-    if constexpr (K == aggregation::PRODUCT) {
-      auto const valid_count = static_cast<int32_t>(col.size() - col.null_count());
-      return numeric::scale_type{col.type().scale() * (valid_count + (init.has_value() ? 1 : 0))};
-    } else if constexpr (K == aggregation::SUM_OF_SQUARES) {
-      return numeric::scale_type{col.type().scale() * 2};
-    } else {
-      return numeric::scale_type{col.type().scale()};
-    }
-  }();
+  // The number of combined elements, on which the scale of a product depends
+  auto const count = col.size() - col.null_count() + (init.has_value() ? 1 : 0);
+  auto const scale = numeric::scale_type{algebra::result_scale(Leaf{}, col.type().scale(), count)};
 
   auto const val = static_cast<cudf::scalar_type_t<Type>*>(result.get());
   auto result_scalar =
@@ -129,46 +125,6 @@ std::unique_ptr<scalar> fixed_point_reduction(
                                    (!init.has_value() || init.value().get().is_valid(stream)),
                                  stream);
   return result_scalar;
-}
-
-/**
- * @brief Reduction for 'sum', 'product', 'sum of squares' for dictionary columns.
- *
- * @tparam Leaf The leaf of `cudf::detail::algebra` to reduce with. Its `value_type` is the
- *              key type of the input dictionary column and its `state_type` the output
- *              data-type for the resulting scalar.
- *
- * @param col Input dictionary column of data to reduce
- * @param init Optional initial value of the reduction
- * @param stream Used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Output scalar in device memory
- */
-template <algebra::commutative_monoid Leaf>
-std::unique_ptr<scalar> dictionary_reduction(
-  column_view const& col,
-  std::optional<std::reference_wrapper<scalar const>> init,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
-{
-  using ElementType = typename Leaf::value_type;
-  CUDF_EXPECTS(!init.has_value(), "Initial value not supported for dictionary reductions");
-
-  auto dcol       = cudf::column_device_view::create(col, stream);
-  auto const leaf = Leaf{};
-
-  auto result = [&] {
-    auto p =
-      cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(*dcol, col.has_nulls());
-    auto it = cuda::transform_iterator(p, algebra::lift_fn<Leaf>{leaf});
-    return cudf::reduction::detail::reduce(it, col.size(), leaf, {}, stream, mr);
-  }();
-
-  // set scalar is valid
-  result->set_valid_async(algebra::is_valid(leaf, col.size() - col.null_count()) &&
-                            (!init.has_value() || init.value().get().is_valid(stream)),
-                          stream);
-  return result;
 }
 
 /**
@@ -229,214 +185,6 @@ struct cast_numeric_scalar_fn {
                                      cudf::memory_resources)
   {
     CUDF_FAIL("input data type is not convertible to output data type");
-  }
-};
-
-/**
- * @brief Call reduce and return a scalar of type bool.
- *
- * This is used by operations `any()` and `all()`.
- *
- * @tparam K The aggregation kind to execute on the column.
- */
-template <aggregation::Kind K>
-struct bool_result_element_dispatcher {
-  template <cudf::concepts::arithmetic ElementType>
-  std::unique_ptr<scalar> operator()(column_view const& col,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    return simple_reduction(col, init, algebra::algebra_for_t<K, ElementType, bool>{}, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<scalar> operator()(column_view const&,
-                                     std::optional<std::reference_wrapper<scalar const>>,
-                                     cuda::stream_ref,
-                                     cudf::memory_resources)
-  {
-    CUDF_FAIL("Reduction operator not supported for this type");
-  }
-};
-
-/**
- * @brief Call reduce and return a scalar of type matching the input column.
- *
- * This is used by operations `min()` and `max()`.
- *
- * @tparam K The aggregation kind to execute on the column.
- */
-template <aggregation::Kind K>
-struct same_element_type_dispatcher {
- private:
-  template <typename ElementType>
-  static constexpr bool is_supported()
-  {
-    return !cudf::is_dictionary<ElementType>() && !std::is_same_v<ElementType, void>;
-  }
-
-  template <cudf::concepts::index_type IndexType>
-  std::unique_ptr<scalar> resolve_key(column_view const& keys,
-                                      scalar const& keys_index,
-                                      cuda::stream_ref stream,
-                                      cudf::memory_resources mr)
-  {
-    auto& index = static_cast<numeric_scalar<IndexType> const&>(keys_index);
-    return cudf::detail::get_element(keys, index.value(stream), stream, mr);
-  }
-
-  template <typename IndexType>
-  std::unique_ptr<scalar> resolve_key(column_view const&,
-                                      scalar const&,
-                                      cuda::stream_ref,
-                                      cudf::memory_resources)
-  {
-    CUDF_FAIL("index type expected for dictionary column");
-  }
-
- public:
-  template <cudf::concepts::nested ElementType>
-  std::unique_ptr<scalar> operator()(column_view const& input,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-    requires(K == aggregation::MIN or K == aggregation::MAX)
-  {
-    CUDF_EXPECTS(!init.has_value(), "Initial value not supported for nested type reductions");
-
-    if (input.is_empty()) { return cudf::make_empty_scalar_like(input, stream, mr); }
-
-    // We will do reduction to find the ARGMIN/ARGMAX index, then return the element at that index.
-    cudf::memory_resources mrs(mr);
-    auto const binop_generator = cudf::reduction::detail::arg_minmax_binop_generator::create<K>(
-      input, stream, mrs.as_temporary());
-    auto const binary_op = cudf::detail::cast_functor<size_type>(binop_generator.binop());
-    auto const minmax_idx =
-      thrust::reduce(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     cuda::counting_iterator<cudf::size_type>{0},
-                     cuda::counting_iterator{input.size()},
-                     size_type{0},
-                     binary_op);
-
-    return cudf::detail::get_element(input, minmax_idx, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<scalar> operator()(column_view const& col,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-    requires(is_supported<ElementType>() and not cudf::concepts::nested<ElementType> and
-             not cudf::concepts::fixed_point<ElementType>)
-  {
-    if (!cudf::is_dictionary(col.type())) {
-      return simple_reduction(
-        col, init, algebra::algebra_for_t<K, ElementType, ElementType>{}, stream, mr);
-    }
-    auto mm = cudf::reduction::detail::minmax(col, stream, mr);
-    return K == aggregation::MIN ? std::move(mm.first) : std::move(mm.second);
-  }
-
-  template <cudf::concepts::fixed_point ElementType>
-  std::unique_ptr<scalar> operator()(column_view const& col,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    return fixed_point_reduction<ElementType, K>(col, init, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<scalar> operator()(column_view const&,
-                                     std::optional<std::reference_wrapper<scalar const>>,
-                                     cuda::stream_ref,
-                                     cudf::memory_resources)
-  {
-    CUDF_FAIL("Reduction operator not supported for this type");
-  }
-};
-
-/**
- * @brief Call reduce and return a scalar of the type specified.
- *
- * This is used by operations sum(), product(), and sum_of_squares().
- * It only supports numeric types. If the output type is not the
- * same as the input type, an extra cast operation may incur.
- *
- * @tparam K The aggregation kind to execute on the column.
- */
-template <aggregation::Kind K>
-struct element_type_dispatcher {
-  /**
-   * @brief Specialization for reducing numeric column types to any output type.
-   */
-  template <typename ElementType, typename OutputType>
-  std::unique_ptr<scalar> reduce(column_view const& col,
-                                 std::optional<std::reference_wrapper<scalar const>> init,
-                                 cuda::stream_ref stream,
-                                 cudf::memory_resources mr)
-  {
-    using Leaf = algebra::algebra_for_t<K, ElementType, OutputType>;
-    return !cudf::is_dictionary(col.type()) ? simple_reduction(col, init, Leaf{}, stream, mr)
-                                            : dictionary_reduction<Leaf>(col, init, stream, mr);
-  }
-
-  /**
-   * @brief Called by the type-dispatcher to reduce the input column `col` using
-   * the `K` aggregation.
-   *
-   * @tparam ElementType The input column type or key type
-   * @param col Input column (must be numeric)
-   * @param output_type Requested type of the scalar result
-   * @param init Optional initial value of the reduction
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource used to allocate the returned scalar's device memory
-   */
-  template <cudf::concepts::arithmetic ElementType>
-  std::unique_ptr<scalar> operator()(column_view const& col,
-                                     data_type const output_type,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    if (output_type.id() == cudf::type_to_id<ElementType>()) {
-      return reduce<ElementType, ElementType>(col, init, stream, mr);
-    }
-
-    using OutputType  = std::conditional_t<cuda::std::is_integral_v<ElementType>, int64_t, double>;
-    auto const result = reduce<ElementType, OutputType>(col, init, stream, mr);
-
-    // This will cast the result to the output_type.
-    return cudf::type_dispatcher(output_type,
-                                 cast_numeric_scalar_fn<OutputType>{},
-                                 static_cast<numeric_scalar<OutputType>*>(result.get()),
-                                 stream,
-                                 mr);
-  }
-
-  /**
-   * @brief Specialization for reducing fixed_point column types to fixed_point number
-   */
-  template <cudf::concepts::fixed_point ElementType>
-  std::unique_ptr<scalar> operator()(column_view const& col,
-                                     data_type const output_type,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    CUDF_EXPECTS(output_type == col.type(), "Output type must be same as input column type.");
-    return fixed_point_reduction<ElementType, K>(col, init, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<scalar> operator()(column_view const&,
-                                     data_type const,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref,
-                                     cudf::memory_resources)
-  {
-    CUDF_FAIL("Reduction operator not supported for this type");
   }
 };
 

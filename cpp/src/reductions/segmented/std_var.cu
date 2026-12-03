@@ -3,46 +3,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "compound.cuh"
+#include "kind_reduction.cuh"
 
-#include <cudf/reduction/detail/segmented_reduction_functions.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+namespace cudf::reduction::detail {
 
-#include <cuda/stream>
+// VARIANCE is intentionally co-located with STD in this translation unit. Both reductions use
+// the same `moments` leaf and segmented CUB reduction shape; keeping them together avoids
+// emitting duplicate device kernel instantiations.
+template std::unique_ptr<column> segmented_reduce_kind<aggregation::STD>(
+  column_view const&,
+  device_span<size_type const>,
+  data_type,
+  null_policy,
+  std::optional<std::reference_wrapper<scalar const>>,
+  segmented_reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
 
-namespace cudf {
-namespace reduction {
-namespace detail {
+template std::unique_ptr<column> segmented_reduce_kind<aggregation::VARIANCE>(
+  column_view const&,
+  device_span<size_type const>,
+  data_type,
+  null_policy,
+  std::optional<std::reference_wrapper<scalar const>>,
+  segmented_reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
 
-// segmented_variance is intentionally co-located with segmented_standard_deviation in this
-// translation unit. Both reductions use the same `moments` leaf and segmented CUB reduction
-// shape; keeping them together avoids emitting duplicate device kernel instantiations.
-std::unique_ptr<cudf::column> segmented_standard_deviation(column_view const& col,
-                                                           device_span<size_type const> offsets,
-                                                           cudf::data_type const output_dtype,
-                                                           null_policy null_handling,
-                                                           size_type ddof,
-                                                           cuda::stream_ref stream,
-                                                           cudf::memory_resources mr)
-{
-  using reducer = compound::detail::compound_segmented_dispatcher<aggregation::STD>;
-  return cudf::type_dispatcher(
-    col.type(), reducer(), col, offsets, output_dtype, null_handling, ddof, stream, mr);
-}
-
-std::unique_ptr<cudf::column> segmented_variance(column_view const& col,
-                                                 device_span<size_type const> offsets,
-                                                 cudf::data_type const output_dtype,
-                                                 null_policy null_handling,
-                                                 size_type ddof,
-                                                 cuda::stream_ref stream,
-                                                 cudf::memory_resources mr)
-{
-  using reducer = compound::detail::compound_segmented_dispatcher<aggregation::VARIANCE>;
-  return cudf::type_dispatcher(
-    col.type(), reducer(), col, offsets, output_dtype, null_handling, ddof, stream, mr);
-}
-
-}  // namespace detail
-}  // namespace reduction
-}  // namespace cudf
+}  // namespace cudf::reduction::detail

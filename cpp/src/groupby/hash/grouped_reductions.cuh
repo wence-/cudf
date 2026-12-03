@@ -134,7 +134,7 @@ struct grouped_state_fn {
   value_accessor<typename Leaf::value_type> value;
   typename Leaf::state_type null_state;  ///< The identity of the leaf
   bool has_nulls;
-  [[no_unique_address]] Leaf leaf;
+  Leaf leaf;
 
   __device__ typename Leaf::state_type operator()(size_type position) const
   {

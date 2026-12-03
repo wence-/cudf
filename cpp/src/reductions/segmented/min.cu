@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "simple.cuh"
+#include "kind_reduction.cuh"
 
 #include <cudf/reduction/detail/segmented_reduction_functions.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -50,25 +50,20 @@ std::unique_ptr<column> string_segmented_minmax(column_view const& col,
 
 }  // namespace cudf::reduction::simple::detail
 
-namespace cudf {
-namespace reduction {
-namespace detail {
+namespace cudf::reduction::detail {
 
-std::unique_ptr<cudf::column> segmented_min(
-  column_view const& col,
-  device_span<size_type const> offsets,
-  data_type const output_dtype,
-  null_policy null_handling,
-  std::optional<std::reference_wrapper<scalar const>> init,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
-{
-  CUDF_EXPECTS(col.type() == output_dtype,
-               "segmented_min() operation requires matching output type");
-  using reducer = simple::detail::same_column_type_dispatcher<aggregation::MIN>;
-  return cudf::type_dispatcher(
-    col.type(), reducer{}, col, offsets, null_handling, init, stream, mr);
-}
-}  // namespace detail
-}  // namespace reduction
-}  // namespace cudf
+template <>
+struct segmented_reduce_special_case<aggregation::MIN>
+  : simple::detail::string_minmax_special_case<aggregation::MIN> {};
+
+template std::unique_ptr<column> segmented_reduce_kind<aggregation::MIN>(
+  column_view const&,
+  device_span<size_type const>,
+  data_type,
+  null_policy,
+  std::optional<std::reference_wrapper<scalar const>>,
+  segmented_reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
+
+}  // namespace cudf::reduction::detail

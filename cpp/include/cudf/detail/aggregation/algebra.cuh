@@ -65,6 +65,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_device_view.cuh>
+#include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/reduction/detail/sum_overflow.cuh>
 #include <cudf/types.hpp>
@@ -320,6 +321,40 @@ CUDF_HOST_DEVICE typename Leaf::state_type fold(
   return value.is_valid ? fold(leaf, state, value.value) : state;
 }
 
+/**
+ * @brief The decimal scale of a state that combines `count` lifted elements of scale
+ * `scale`.
+ *
+ * It is the scale of the elements, unless the leaf has a member `result_scale`: a sum of
+ * squares has twice the scale, a product of `count` elements `count` times it.
+ */
+template <monoid Leaf>
+constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
+{
+  if constexpr (requires { leaf.result_scale(scale, count); }) {
+    return leaf.result_scale(scale, count);
+  } else {
+    return scale;
+  }
+}
+
+/**
+ * @brief The struct `Algebra` for a requested aggregation.
+ *
+ * The parameters of a kind (`ddof`, the bitwise operation) are members of its struct,
+ * which has a static member `from` to read them from the request. A struct without
+ * parameters is default constructed.
+ */
+template <typename Algebra>
+Algebra from_request(cudf::aggregation const& request)
+{
+  if constexpr (requires { Algebra::from(request); }) {
+    return Algebra::from(request);
+  } else {
+    return Algebra{};
+  }
+}
+
 // ---------------------------------------------------------------------------------------
 // Leaves
 
@@ -369,7 +404,9 @@ struct sum : device_operator_monoid<DeviceSum, Source, State> {};
 /// PRODUCT
 template <typename Source, typename State>
   requires device_operator_for<DeviceProduct, Source, State>
-struct product : device_operator_monoid<DeviceProduct, Source, State> {};
+struct product : device_operator_monoid<DeviceProduct, Source, State> {
+  static constexpr int32_t result_scale(int32_t scale, size_type count) { return scale * count; }
+};
 
 /// MIN. ALL is `min<Source, bool>`.
 template <typename Source, typename State>
@@ -395,6 +432,11 @@ struct bitwise {
   static constexpr bool commutative = true;
 
   bitwise_op op;  ///< The operation that combines states
+
+  static bitwise from(cudf::aggregation const& request)
+  {
+    return {dynamic_cast<bitwise_aggregation const&>(request).bit_op};
+  }
 
   CUDF_HOST_DEVICE constexpr state_type identity() const
   {
@@ -425,6 +467,8 @@ struct sum_of_squares : device_operator_monoid<DeviceSum, Source, State> {
     auto const x = static_cast<State>(value);
     return static_cast<State>(x * x);
   }
+
+  static constexpr int32_t result_scale(int32_t scale, size_type) { return scale * 2; }
 };
 
 /**
@@ -855,6 +899,11 @@ struct variance {
 
   size_type ddof;  ///< Delta degrees of freedom: the divisor is `count - ddof`
 
+  static variance from(cudf::aggregation const& request)
+  {
+    return {dynamic_cast<var_aggregation const&>(request)._ddof};
+  }
+
   CUDF_HOST_DEVICE constexpr result_type finalize(moments_state<Result> const& state) const
   {
     return state.m2 / (state.count - ddof);
@@ -873,6 +922,11 @@ struct standard_deviation {
   using result_type = Result;
 
   size_type ddof;  ///< Delta degrees of freedom: the divisor is `count - ddof`
+
+  static standard_deviation from(cudf::aggregation const& request)
+  {
+    return {dynamic_cast<std_aggregation const&>(request)._ddof};
+  }
 
   CUDF_HOST_DEVICE result_type finalize(moments_state<Result> const& state) const
   {
@@ -893,8 +947,10 @@ struct standard_deviation {
  * `State`.
  *
  * `State` is the state of the leaf for the aggregations that are their own leaf, and the
- * result type for the others. A consumer chooses it: whole-column reduce accumulates
- * in the requested output type, a scan in the source type.
+ * result type for the others. Where a kind leaves it open a consumer chooses it:
+ * whole-column reduce accumulates a sum in the requested output type, a scan in the
+ * source type. MIN and MAX select an element, so their state is the source type, as
+ * is that of the bitwise kinds, and ANY and ALL combine `bool`.
  *
  * There is no member `type` when the combination is not supported; `supported` tests for
  * that.
@@ -919,13 +975,13 @@ template <typename Source, typename State>
 struct algebra_for<cudf::aggregation::SUM, Source, State> : impl::instance_of<sum, Source, State> {};
 template <typename Source, typename State>
 struct algebra_for<cudf::aggregation::PRODUCT, Source, State> : impl::instance_of<product, Source, State> {};
-template <typename Source, typename State>
+template <typename Source, cuda::std::same_as<Source> State>
 struct algebra_for<cudf::aggregation::MIN, Source, State> : impl::instance_of<min, Source, State> {};
-template <typename Source, typename State>
+template <typename Source, cuda::std::same_as<Source> State>
 struct algebra_for<cudf::aggregation::MAX, Source, State> : impl::instance_of<max, Source, State> {};
-template <typename Source, typename State>
+template <typename Source, cuda::std::same_as<bool> State>
 struct algebra_for<cudf::aggregation::ANY, Source, State> : impl::instance_of<max, Source, State> {};
-template <typename Source, typename State>
+template <typename Source, cuda::std::same_as<bool> State>
 struct algebra_for<cudf::aggregation::ALL, Source, State> : impl::instance_of<min, Source, State> {};
 template <typename Source, typename State>
 struct algebra_for<cudf::aggregation::SUM_OF_SQUARES, Source, State> : impl::instance_of<sum_of_squares, Source, State> {};
@@ -935,7 +991,7 @@ template <typename Source, typename State>
 struct algebra_for<cudf::aggregation::VARIANCE, Source, State> : impl::instance_of<variance, Source, State> {};
 template <typename Source, typename State>
 struct algebra_for<cudf::aggregation::STD, Source, State> : impl::instance_of<standard_deviation, Source, State> {};
-template <typename Source, typename State>
+template <typename Source, cuda::std::same_as<Source> State>
 struct algebra_for<cudf::aggregation::BITWISE_AGG, Source, State> : impl::instance_of<bitwise, Source, State> {};
 // clang-format on
 
@@ -948,5 +1004,21 @@ using algebra_for_t = typename algebra_for<K, Source, State>::type;
  */
 template <cudf::aggregation::Kind K, typename Source, typename State>
 concept supported = requires { typename algebra_for<K, Source, State>::type; };
+
+/// Whether aggregation kind `K` over `Source` elements is a leaf with state `State`: its
+/// result is its state.
+template <cudf::aggregation::Kind K, typename Source, typename State>
+concept supported_leaf =
+  supported<K, Source, State> and finalizes_to_state<algebra_for_t<K, Source, State>>;
+
+/**
+ * @brief Whether the state type of the leaf of kind `K` over `Source` elements is its
+ * consumer's choice: an `int32_t` SUM may be accumulated in `int64_t`.
+ *
+ * It is not if the source type fixes it (MIN) or the kind does (ANY).
+ */
+template <cudf::aggregation::Kind K, typename Source>
+concept accumulates_in_any_state =
+  supported_leaf<K, Source, int64_t> and supported_leaf<K, Source, double>;
 
 }  // namespace cudf::detail::algebra

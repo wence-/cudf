@@ -144,42 +144,31 @@ std::unique_ptr<column> string_segmented_minmax(column_view const& col,
                                                 cudf::memory_resources mr);
 
 /**
- * @brief String segmented reduction for 'min', 'max'.
+ * @brief The columns whose segmented MIN or MAX is not reduced with the `min` or `max`
+ * leaf: string columns, for which the row indices are reduced with a comparator of the
+ * strings and the selected rows gathered.
  *
- * This algorithm uses argmin/argmax as a custom comparator to build a gather
- * map, then builds the output.
- *
- * @tparam InputType    the input column data-type
- * @tparam K            the aggregation kind, MIN or MAX
- *
- * @param col Input column of data to reduce
- * @param offsets Indices to segment boundaries
- * @param null_handling How null entries are processed within each segment
- * @param stream Used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Output column in device memory
+ * @tparam K MIN or MAX
  */
-template <typename InputType, aggregation::Kind K>
+template <aggregation::Kind K>
   requires(K == aggregation::MIN or K == aggregation::MAX)
-std::unique_ptr<column> string_segmented_reduction(column_view const& col,
-                                                   device_span<size_type const> offsets,
-                                                   null_policy null_handling,
-                                                   cuda::stream_ref stream,
-                                                   cudf::memory_resources mr)
-{
-  bool constexpr is_argmin = K == aggregation::MIN;
-  return string_segmented_minmax(col, offsets, is_argmin, null_handling, stream, mr);
-}
-
-template <typename InputType, aggregation::Kind K>
-std::unique_ptr<column> string_segmented_reduction(column_view const& col,
-                                                   device_span<size_type const> offsets,
-                                                   null_policy null_handling,
-                                                   cuda::stream_ref stream,
-                                                   cudf::memory_resources mr)
-{
-  CUDF_FAIL("Segmented reduction on string column only supports min and max reduction.");
-}
+struct string_minmax_special_case {
+  static std::unique_ptr<column> reduce(column_view const& col,
+                                        device_span<size_type const> offsets,
+                                        data_type output_dtype,
+                                        null_policy null_handling,
+                                        std::optional<std::reference_wrapper<scalar const>> init,
+                                        segmented_reduce_aggregation const&,
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources const& mr)
+  {
+    if (col.type().id() != type_id::STRING) { return nullptr; }
+    CUDF_EXPECTS(col.type() == output_dtype,
+                 "MIN and MAX require the output type to match the column type");
+    CUDF_EXPECTS(!init.has_value(), "Initial value not supported for strings");
+    return string_segmented_minmax(col, offsets, K == aggregation::MIN, null_handling, stream, mr);
+  }
+};
 
 /**
  * @brief Specialization for fixed-point segmented reduction
@@ -207,11 +196,13 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
   using RepType = device_storage_type_t<InputType>;
   auto result   = simple_segmented_reduction<algebra::algebra_for_t<K, RepType, RepType>>(
     col, offsets, null_handling, init, stream, mr);
-  auto const scale = [&] {
-    if constexpr (K == aggregation::PRODUCT) {
-      // The product aggregation requires updating the scale of the fixed-point output column.
-      // The output scale needs to be the maximum count of all segments multiplied by
-      // the input scale value.
+  auto const leaf        = algebra::algebra_for_t<K, RepType, RepType>{};
+  auto const input_scale = col.type().scale();
+  auto const scale       = [&] {
+    if (algebra::result_scale(leaf, input_scale, 1) !=
+        algebra::result_scale(leaf, input_scale, 2)) {
+      // The scale depends on the number of elements combined (a product), so that of the
+      // output column is the scale of the segment with the most valid elements.
       cuda::device_buffer<size_type> const counts =
         cudf::reduction::detail::segmented_counts(col.null_mask(),
                                                   col.has_nulls(),
@@ -227,7 +218,8 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
                        size_type{0},
                        cuda::maximum<size_type>{});
 
-      auto const new_scale = numeric::scale_type{col.type().scale() * max_count};
+      auto const new_scale =
+        numeric::scale_type{algebra::result_scale(leaf, input_scale, max_count)};
 
       // adjust values in each segment to match the new scale
       auto const d_col = column_device_view::create(col, stream);
@@ -239,12 +231,7 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
                           [new_scale] __device__(auto fp) { return fp.rescaled(new_scale); }));
       return new_scale;
     }
-
-    if constexpr (K == aggregation::SUM_OF_SQUARES) {
-      return numeric::scale_type{col.type().scale() * 2};
-    }
-
-    return numeric::scale_type{col.type().scale()};
+    return numeric::scale_type{algebra::result_scale(leaf, input_scale, 1)};
   }();
 
   auto const size       = result->size();        // get these before
@@ -257,226 +244,6 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
                                   std::move(*(contents.null_mask)),
                                   null_count);
 }
-
-/**
- * @brief Call reduce and return a column of type bool.
- *
- * This is used by operations `any()` and `all()`.
- *
- * @tparam K The aggregation kind to execute on the column.
- */
-template <aggregation::Kind K>
-struct bool_result_column_dispatcher {
-  template <cudf::concepts::arithmetic ElementType>
-  std::unique_ptr<column> operator()(column_view const& col,
-                                     device_span<size_type const> offsets,
-                                     null_policy null_handling,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    return simple_segmented_reduction<algebra::algebra_for_t<K, ElementType, bool>>(
-      col, offsets, null_handling, init, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<column> operator()(column_view const&,
-                                     device_span<size_type const>,
-                                     null_policy,
-                                     std::optional<std::reference_wrapper<scalar const>>,
-                                     cuda::stream_ref,
-                                     cudf::memory_resources)
-  {
-    CUDF_FAIL("Reduction operator not supported for this type");
-  }
-};
-
-/**
- * @brief Call reduce and return a column of type matching the input column.
- *
- * This is used by operations `min()` and `max()`.
- *
- * @tparam K The aggregation kind to execute on the column.
- */
-template <aggregation::Kind K>
-struct same_column_type_dispatcher {
- private:
-  template <typename ElementType>
-  static constexpr bool is_supported()
-  {
-    return !(cudf::concepts::dictionary<ElementType> || cudf::concepts::nested<ElementType>);
-  }
-
- public:
-  template <typename ElementType>
-    requires(is_supported<ElementType>() and not cudf::concepts::string_view<ElementType> and
-             not cudf::concepts::fixed_point<ElementType>)
-  std::unique_ptr<column> operator()(column_view const& col,
-                                     device_span<size_type const> offsets,
-                                     null_policy null_handling,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    return simple_segmented_reduction<algebra::algebra_for_t<K, ElementType, ElementType>>(
-      col, offsets, null_handling, init, stream, mr);
-  }
-
-  template <cudf::concepts::string_view ElementType>
-    requires(is_supported<ElementType>())
-  std::unique_ptr<column> operator()(column_view const& col,
-                                     device_span<size_type const> offsets,
-                                     null_policy null_handling,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    CUDF_EXPECTS(!init.has_value(), "Initial value not supported for strings");
-
-    return string_segmented_reduction<ElementType, K>(col, offsets, null_handling, stream, mr);
-  }
-
-  template <cudf::concepts::fixed_point ElementType>
-    requires(is_supported<ElementType>())
-  std::unique_ptr<column> operator()(column_view const& col,
-                                     device_span<size_type const> offsets,
-                                     null_policy null_handling,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    return fixed_point_segmented_reduction<ElementType, K>(
-      col, offsets, null_handling, init, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<column> operator()(column_view const&,
-                                     device_span<size_type const>,
-                                     null_policy,
-                                     std::optional<std::reference_wrapper<scalar const>>,
-                                     cuda::stream_ref,
-                                     cudf::memory_resources)
-  {
-    CUDF_FAIL("Reduction operator not supported for this type");
-  }
-};
-
-/**
- * @brief Call reduce and return a column of the type specified.
- *
- * This is used by operations such as sum(), product(), sum_of_squares(), etc
- * It only supports numeric types. If the output type is not the
- * same as the input type, an extra cast operation may occur.
- *
- * @tparam K The aggregation kind to execute on the column.
- */
-template <aggregation::Kind K>
-struct column_type_dispatcher {
-  /**
-   * @brief Specialization for reducing floating-point column types to any output type.
-   *
-   * This is called when the output_type does not match the ElementType.
-   * The input values are promoted to double (via transform-iterator) for the
-   * reduce calculation. The result is then cast to the specified output_type.
-   */
-  template <cuda::std::floating_point ElementType>
-  std::unique_ptr<column> reduce_numeric(column_view const& col,
-                                         device_span<size_type const> offsets,
-                                         data_type const output_type,
-                                         null_policy null_handling,
-                                         std::optional<std::reference_wrapper<scalar const>> init,
-                                         cuda::stream_ref stream,
-                                         cudf::memory_resources mr)
-  {
-    // Floats are computed in double precision and then cast to the output type
-    auto result = simple_segmented_reduction<algebra::algebra_for_t<K, ElementType, double>>(
-      col, offsets, null_handling, init, stream, mr);
-    if (output_type == result->type()) { return result; }
-    return cudf::detail::cast(*result, output_type, stream, mr);
-  }
-
-  /**
-   * @brief Specialization for reducing integer column types to any output type.
-   *
-   * This is called when the output_type does not match the ElementType.
-   * The input values are promoted to int64_t (via transform-iterator) for the
-   * reduce calculation. The result is then cast to the specified output_type.
-   *
-   * For uint64_t case, the only reasonable output_type is also UINT64 and
-   * this is not called when the input/output types match.
-   */
-  template <cuda::std::integral ElementType>
-  std::unique_ptr<column> reduce_numeric(column_view const& col,
-                                         device_span<size_type const> offsets,
-                                         data_type const output_type,
-                                         null_policy null_handling,
-                                         std::optional<std::reference_wrapper<scalar const>> init,
-                                         cuda::stream_ref stream,
-                                         cudf::memory_resources mr)
-  {
-    // Integers are computed in int64 precision and then cast to the output type.
-    auto result = simple_segmented_reduction<algebra::algebra_for_t<K, ElementType, int64_t>>(
-      col, offsets, null_handling, init, stream, mr);
-    if (output_type == result->type()) { return result; }
-    return cudf::detail::cast(*result, output_type, stream, mr);
-  }
-
-  /**
-   * @brief Called by the type-dispatcher to reduce the input column `col` using
-   * the `K` aggregation.
-   *
-   * @tparam ElementType The input column type or key type
-   * @param col Input column (must be numeric)
-   * @param offsets Indices to segment boundaries
-   * @param output_type Requested type of the output column
-   * @param null_handling How null entries are processed within each segment
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource used to allocate the returned scalar's device memory
-   */
-  template <cudf::concepts::arithmetic ElementType>
-  std::unique_ptr<column> operator()(column_view const& col,
-                                     device_span<size_type const> offsets,
-                                     data_type const output_type,
-                                     null_policy null_handling,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    // If the output type matches the input type, then reduce using that type
-    if (output_type.id() == cudf::type_to_id<ElementType>()) {
-      return simple_segmented_reduction<algebra::algebra_for_t<K, ElementType, ElementType>>(
-        col, offsets, null_handling, init, stream, mr);
-    }
-    // otherwise, reduce and map to output type
-    return reduce_numeric<ElementType>(col, offsets, output_type, null_handling, init, stream, mr);
-  }
-
-  template <cudf::concepts::fixed_point ElementType>
-  std::unique_ptr<column> operator()(column_view const& col,
-                                     device_span<size_type const> offsets,
-                                     data_type const output_type,
-                                     null_policy null_handling,
-                                     std::optional<std::reference_wrapper<scalar const>> init,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-  {
-    CUDF_EXPECTS(output_type == col.type(), "Output type must be same as input column type.");
-    return fixed_point_segmented_reduction<ElementType, K>(
-      col, offsets, null_handling, init, stream, mr);
-  }
-
-  template <typename ElementType>
-  std::unique_ptr<column> operator()(column_view const&,
-                                     device_span<size_type const>,
-                                     data_type const,
-                                     null_policy,
-                                     std::optional<std::reference_wrapper<scalar const>>,
-                                     cuda::stream_ref,
-                                     cudf::memory_resources)
-  {
-    CUDF_FAIL("Reduction operator not supported for this type");
-  }
-};
 
 }  // namespace detail
 }  // namespace simple

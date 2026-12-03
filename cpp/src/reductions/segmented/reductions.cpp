@@ -61,33 +61,13 @@ struct segmented_reduce_dispatch_functor {
   template <segmented_reduce_aggregation::Kind k>
   std::unique_ptr<column> operator()(segmented_reduce_aggregation const& agg)
   {
+    // The kinds reduced with their struct in `cudf::detail::algebra`. There is no segmented
+    // bitwise reduction.
+    if constexpr (reduced_types_of(k) != reduced_types::NONE and k != aggregation::BITWISE_AGG) {
+      return segmented_reduce_kind<k>(
+        col, offsets, output_dtype, null_handling, init, agg, stream, mr);
+    }
     switch (k) {
-      case segmented_reduce_aggregation::SUM:
-        return segmented_sum(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::PRODUCT:
-        return segmented_product(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::MIN:
-        return segmented_min(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::MAX:
-        return segmented_max(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::ANY:
-        return segmented_any(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::ALL:
-        return segmented_all(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::SUM_OF_SQUARES:
-        return segmented_sum_of_squares(col, offsets, output_dtype, null_handling, stream, mr);
-      case segmented_reduce_aggregation::MEAN:
-        return segmented_mean(col, offsets, output_dtype, null_handling, stream, mr);
-      case segmented_reduce_aggregation::VARIANCE: {
-        auto var_agg = static_cast<cudf::detail::var_aggregation const&>(agg);
-        return segmented_variance(
-          col, offsets, output_dtype, null_handling, var_agg._ddof, stream, mr);
-      }
-      case segmented_reduce_aggregation::STD: {
-        auto var_agg = static_cast<cudf::detail::std_aggregation const&>(agg);
-        return segmented_standard_deviation(
-          col, offsets, output_dtype, null_handling, var_agg._ddof, stream, mr);
-      }
       case segmented_reduce_aggregation::NUNIQUE:
         return segmented_nunique(col, offsets, null_handling, stream, mr);
       case aggregation::HOST_UDF: {
