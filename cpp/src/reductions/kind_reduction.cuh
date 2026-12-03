@@ -71,6 +71,7 @@ struct reduce_special_case {
 template <aggregation::Kind K>
 struct kind_reduction_fn {
   column_view const& col;
+  data_type element_type;
   data_type output_dtype;
   std::optional<std::reference_wrapper<scalar const>> init;
   reduce_aggregation const& agg;
@@ -124,7 +125,8 @@ struct kind_reduction_fn {
     } else if constexpr (cudf::is_fixed_point<ElementType>()) {
       using Rep = device_storage_type_t<ElementType>;
       if constexpr (algebra::supported_leaf<K, Rep, Rep>) {
-        CUDF_EXPECTS(output_dtype == col.type(), "Output type must be same as input column type.");
+        CUDF_EXPECTS(output_dtype == element_type,
+                     "Output type must be same as input column type.");
         return simple::detail::fixed_point_reduction<ElementType, K>(col, init, stream, mr);
       } else {
         CUDF_FAIL("Reduction operator not supported for this type");
@@ -171,8 +173,8 @@ std::unique_ptr<scalar> reduce_kind(column_view const& col,
   }
   auto const element_type =
     cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
-  return cudf::type_dispatcher(element_type,
-                               kind_reduction_fn<K>{col, output_dtype, init, agg, stream, mr});
+  return cudf::type_dispatcher(
+    element_type, kind_reduction_fn<K>{col, element_type, output_dtype, init, agg, stream, mr});
 }
 
 }  // namespace cudf::reduction::detail

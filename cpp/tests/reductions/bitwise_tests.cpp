@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -274,4 +274,48 @@ TYPED_TEST(BitwiseAggTypedTest, SingleRow)
 
   EXPECT_EQ(single_value, static_cast<cudf::scalar_type_t<T>*>(result_xor.get())->value());
   EXPECT_TRUE(result_xor->is_valid());
+}
+
+TYPED_TEST(BitwiseAggTypedTest, DictionaryColumn)
+{
+  using T = TypeParam;
+
+  auto const input_data = [] {
+    if constexpr (std::is_same_v<T, bool>) {
+      return std::vector<T>{true, false, true, true, true, true};
+    } else {
+      return std::vector<T>{0x1F, 0x0F, 0x33, static_cast<T>(0x55), 0x2F, 0x3F};
+    }
+  }();
+  auto const validity = std::vector<bool>{true, true, false, true, true, true};
+  auto const dict_col = cudf::test::dictionary_column_wrapper<T>(
+    input_data.begin(), input_data.end(), validity.begin());
+
+  auto const expected_and =
+    static_cast<T>(input_data[0] & input_data[1] & input_data[3] & input_data[4] & input_data[5]);
+  auto const expected_or =
+    static_cast<T>(input_data[0] | input_data[1] | input_data[3] | input_data[4] | input_data[5]);
+  auto const expected_xor =
+    static_cast<T>(input_data[0] ^ input_data[1] ^ input_data[3] ^ input_data[4] ^ input_data[5]);
+
+  auto const dtype = cudf::data_type{cudf::type_to_id<T>()};
+  auto const r_and =
+    cudf::reduce(dict_col,
+                 *cudf::make_bitwise_aggregation<cudf::reduce_aggregation>(cudf::bitwise_op::AND),
+                 dtype);
+  auto const r_or =
+    cudf::reduce(dict_col,
+                 *cudf::make_bitwise_aggregation<cudf::reduce_aggregation>(cudf::bitwise_op::OR),
+                 dtype);
+  auto const r_xor =
+    cudf::reduce(dict_col,
+                 *cudf::make_bitwise_aggregation<cudf::reduce_aggregation>(cudf::bitwise_op::XOR),
+                 dtype);
+
+  EXPECT_TRUE(r_and->is_valid());
+  EXPECT_EQ(expected_and, static_cast<cudf::scalar_type_t<T>*>(r_and.get())->value());
+  EXPECT_TRUE(r_or->is_valid());
+  EXPECT_EQ(expected_or, static_cast<cudf::scalar_type_t<T>*>(r_or.get())->value());
+  EXPECT_TRUE(r_xor->is_valid());
+  EXPECT_EQ(expected_xor, static_cast<cudf::scalar_type_t<T>*>(r_xor.get())->value());
 }

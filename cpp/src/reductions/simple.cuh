@@ -39,14 +39,17 @@ namespace detail {
  * @tparam Leaf The leaf of `cudf::detail::algebra` to reduce with. Its `value_type` is the
  *              input column data-type, or that of the keys of a dictionary column, and
  *              its `state_type` the output data-type.
+ * @tparam ScalarElementType The element type of the optional `init` scalar (e.g. a fixed-point
+ *                           type when `Leaf::value_type` is its representation type).
  *
  * @param col Input column of data to reduce
  * @param init Optional initial value of the reduction
+ * @param leaf The leaf monoid instance
  * @param stream Used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned scalar's device memory
  * @return Output scalar in device memory
  */
-template <algebra::commutative_monoid Leaf>
+template <algebra::commutative_monoid Leaf, typename ScalarElementType = typename Leaf::value_type>
 std::unique_ptr<scalar> simple_reduction(column_view const& col,
                                          std::optional<std::reference_wrapper<scalar const>> init,
                                          Leaf const& leaf,
@@ -65,7 +68,7 @@ std::unique_ptr<scalar> simple_reduction(column_view const& col,
   // The initial value is a state, supplied as a scalar of the element type
   std::optional<ResultType> const initial_value = [&] {
     if (init.has_value() && init.value().get().is_valid(stream)) {
-      using ScalarType = cudf::scalar_type_t<ElementType>;
+      using ScalarType = cudf::scalar_type_t<ScalarElementType>;
       auto input_value = static_cast<ScalarType const*>(&init.value().get())->value(stream);
       return std::optional<ResultType>(static_cast<ResultType>(input_value));
     } else {
@@ -112,11 +115,14 @@ std::unique_ptr<scalar> fixed_point_reduction(
   using Type = device_storage_type_t<DecimalXX>;
   using Leaf = algebra::algebra_for_t<K, Type, Type>;
 
-  auto result = simple_reduction(col, init, Leaf{}, stream, mr);
+  auto result = simple_reduction<Leaf, DecimalXX>(col, init, Leaf{}, stream, mr);
 
   // The number of combined elements, on which the scale of a product depends
+  auto const element_type =
+    cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
   auto const count = col.size() - col.null_count() + (init.has_value() ? 1 : 0);
-  auto const scale = numeric::scale_type{algebra::result_scale(Leaf{}, col.type().scale(), count)};
+  auto const scale =
+    numeric::scale_type{algebra::result_scale(Leaf{}, element_type.scale(), count)};
 
   auto const val = static_cast<cudf::scalar_type_t<Type>*>(result.get());
   auto result_scalar =

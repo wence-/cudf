@@ -224,7 +224,7 @@ concept scale_depends_on_count = requires(Leaf const& leaf, int32_t scale, size_
  * times the scale).
  */
 template <monoid Leaf>
-constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
+CUDF_HOST_DEVICE constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
 {
   if constexpr (scale_depends_on_count<Leaf>) {
     return leaf.result_scale(scale, count);

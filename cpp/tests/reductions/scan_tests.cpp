@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -553,6 +553,37 @@ TEST_F(ScanExclusiveErrorTest, ExclusiveThrows)
     cudf::scan(
       col, *cudf::make_count_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE),
     cudf::logic_error);
+}
+
+TEST_F(ScanExclusiveErrorTest, ExclusiveCount)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> col({10, 20, 30, 40, 50}, {1, 1, 0, 1, 1});
+  auto const count_valid_exclude =
+    cudf::scan(col,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::EXCLUDE),
+               cudf::scan_type::EXCLUSIVE,
+               cudf::null_policy::EXCLUDE);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_valid_exclude({0, 1, 2, 2, 3},
+                                                                                 {1, 1, 0, 1, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_valid_exclude, count_valid_exclude->view());
+
+  auto const count_valid_include =
+    cudf::scan(col,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::EXCLUDE),
+               cudf::scan_type::EXCLUSIVE,
+               cudf::null_policy::INCLUDE);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_valid_include({0, 1, 2, 0, 0},
+                                                                                 {1, 1, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_valid_include, count_valid_include->view());
+
+  auto const count_all =
+    cudf::scan(col,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::INCLUDE),
+               cudf::scan_type::EXCLUSIVE,
+               cudf::null_policy::EXCLUDE);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_all({0, 1, 2, 3, 4},
+                                                                       {1, 1, 0, 1, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_all, count_all->view());
 }
 
 // ============== Chrono MinMax ==============

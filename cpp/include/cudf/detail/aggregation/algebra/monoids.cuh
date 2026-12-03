@@ -83,7 +83,10 @@ struct sum : device_operator_monoid<DeviceSum, Source, State> {};
 template <typename Source, typename State>
   requires device_operator_for<DeviceProduct, Source, State>
 struct product : device_operator_monoid<DeviceProduct, Source, State> {
-  static constexpr int32_t result_scale(int32_t scale, size_type count) { return scale * count; }
+  CUDF_HOST_DEVICE static constexpr int32_t result_scale(int32_t scale, size_type count)
+  {
+    return scale * count;
+  }
 };
 
 /// MIN. ALL is `min<Source, bool>`.
@@ -147,7 +150,7 @@ struct sum_of_squares : device_operator_monoid<DeviceSum, Source, State> {
     return static_cast<State>(x * x);
   }
 
-  static constexpr int32_t result_scale(int32_t scale) { return scale * 2; }
+  CUDF_HOST_DEVICE static constexpr int32_t result_scale(int32_t scale) { return scale * 2; }
 };
 
 /**

@@ -10,7 +10,6 @@
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
-#include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -46,32 +45,35 @@ struct scan_dispatcher {
    */
   template <cudf::concepts::arithmetic T>
   std::unique_ptr<column> operator()(column_view const& input,
-                                     bitmask_type const*,
+                                     bitmask_type const* mask,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
   {
-    auto output_column =
-      detail::allocate_like(input, input.size(), mask_allocation_policy::NEVER, stream, mr);
-    mutable_column_view output = output_column->mutable_view();
-
-    auto d_input = column_device_view::create(input, stream);
-
     if constexpr (K == aggregation::COUNT_VALID) {
-      // TODO: This is not a count. `DeviceCount` is not associative (it returns its second
-      // argument plus one), so what this scan returns is not well defined. It is what an
-      // exclusive scan of a count has always done, kept until it is fixed in its own change.
-      auto identity = DeviceCount::identity<T>();
-      auto begin    = make_null_replacement_iterator(*d_input, identity, input.has_nulls());
-      // CUB 2.0.0 requires that the binary operator returns the same type as the identity.
-      auto const binary_op = cudf::detail::cast_functor<T>(DeviceCount{});
+      auto output_column = make_numeric_column(data_type{type_to_id<size_type>()},
+                                               input.size(),
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               mr);
+      auto output        = output_column->mutable_view();
+      auto const begin   = make_counting_transform_iterator(
+        0, cuda::proclaim_return_type<size_type>([mask] __device__(auto idx) -> size_type {
+          return static_cast<size_type>(mask == nullptr || bit_is_set(mask, idx));
+        }));
       thrust::exclusive_scan(
         rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
         begin,
         begin + input.size(),
-        output.data<T>(),
-        identity,
-        binary_op);
+        output.data<size_type>(),
+        size_type{0});
+      CUDF_CHECK_CUDA(stream.get());
+      return output_column;
     } else {
+      auto output_column =
+        detail::allocate_like(input, input.size(), mask_allocation_policy::NEVER, stream, mr);
+      mutable_column_view output = output_column->mutable_view();
+
+      auto d_input = column_device_view::create(input, stream);
       // A scan accumulates in the type of its input, and its output is the states of the leaf.
       using Leaf      = algebra::algebra_for_t<K, T, T>;
       auto const leaf = Leaf{};
@@ -85,10 +87,10 @@ struct scan_dispatcher {
         output.data<T>(),
         leaf.identity(),
         algebra::combine_fn<Leaf>{leaf});
-    }
 
-    CUDF_CHECK_CUDA(stream.get());
-    return output_column;
+      CUDF_CHECK_CUDA(stream.get());
+      return output_column;
+    }
   }
 
   template <typename T, typename... Args>

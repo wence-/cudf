@@ -3152,6 +3152,40 @@ TYPED_TEST(DictionaryReductionTest, VarStd)
                    std_nulls);
 }
 
+TEST_F(ReductionDtypeTest, DictionaryFixedPoint)
+{
+  using Decimal     = numeric::decimal32;
+  auto const scale  = numeric::scale_type{-2};
+  auto const values = cudf::test::fixed_point_column_wrapper<int32_t>(
+    {10, 30, 20, 30}, {true, true, false, true}, scale);
+  auto const dict = cudf::dictionary::encode(values);
+
+  auto const out_type = cudf::data_type{cudf::type_id::DECIMAL32, scale};
+  auto const sum_res =
+    cudf::reduce(dict->view(), *cudf::make_sum_aggregation<reduce_aggregation>(), out_type);
+  EXPECT_TRUE(sum_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::fixed_point_scalar<Decimal> const&>(*sum_res).fixed_point_value(),
+            Decimal(numeric::scaled_integer<int32_t>{70, scale}));
+
+  auto const min_res =
+    cudf::reduce(dict->view(), *cudf::make_min_aggregation<reduce_aggregation>(), out_type);
+  EXPECT_TRUE(min_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::fixed_point_scalar<Decimal> const&>(*min_res).fixed_point_value(),
+            Decimal(numeric::scaled_integer<int32_t>{10, scale}));
+
+  auto const max_res =
+    cudf::reduce(dict->view(), *cudf::make_max_aggregation<reduce_aggregation>(), out_type);
+  EXPECT_TRUE(max_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::fixed_point_scalar<Decimal> const&>(*max_res).fixed_point_value(),
+            Decimal(numeric::scaled_integer<int32_t>{30, scale}));
+
+  auto const prod_res =
+    cudf::reduce(dict->view(), *cudf::make_product_aggregation<reduce_aggregation>(), out_type);
+  EXPECT_TRUE(prod_res->is_valid());
+  EXPECT_EQ(static_cast<cudf::fixed_point_scalar<Decimal> const&>(*prod_res).fixed_point_value(),
+            Decimal(numeric::scaled_integer<int32_t>{9000, numeric::scale_type{-6}}));
+}
+
 TYPED_TEST(DictionaryReductionTest, NthElement)
 {
   using T = TypeParam;

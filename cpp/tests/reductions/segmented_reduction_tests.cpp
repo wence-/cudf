@@ -1299,27 +1299,42 @@ TYPED_TEST(SegmentedReductionFixedPointTest, Product)
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_product_aggregation<cudf::segmented_reduce_aggregation>();
 
-  for (auto scale : {-2, 0, 5}) {
+  for (auto scale : {-2, 0, 1}) {
     auto input = cudf::test::fixed_point_column_wrapper<RepType>(
-      {-10, 1, 33, 40, XXX, 50, 11000, XXX, XXX, XXX, XXX, XXX},
+      {-10, 1, 33, 40, XXX, 50, 1000, XXX, XXX, XXX, XXX, XXX},
       {1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0},
       numeric::scale_type{scale});
     auto const out_type = cudf::column_view(input).type();
+    auto const rescale  = [&](RepType val, int count, int max_count) -> RepType {
+      return TypeParam{numeric::scaled_integer<RepType>{val, numeric::scale_type{scale * count}}}
+        .rescaled(numeric::scale_type{scale * max_count})
+        .value();
+    };
     auto result =
       cudf::segmented_reduce(input, d_offsets, *agg, out_type, cudf::null_policy::INCLUDE);
     auto expect = cudf::test::fixed_point_column_wrapper<RepType>(
-      {-330, XXX, 11000, XXX, XXX, XXX}, {1, 0, 1, 0, 0, 0}, numeric::scale_type{scale * 3});
+      {rescale(-330, 3, 3), XXX, rescale(1000, 1, 3), XXX, XXX, XXX},
+      {1, 0, 1, 0, 0, 0},
+      numeric::scale_type{scale * 3});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expect);
 
     result = cudf::segmented_reduce(input, d_offsets, *agg, out_type, cudf::null_policy::EXCLUDE);
     expect = cudf::test::fixed_point_column_wrapper<RepType>(
-      {-330, 2000, 11000, XXX, XXX, XXX}, {1, 1, 1, 0, 0, 0}, numeric::scale_type{scale * 3});
+      {rescale(-330, 3, 3), rescale(2000, 2, 3), rescale(1000, 1, 3), XXX, XXX, XXX},
+      {1, 1, 1, 0, 0, 0},
+      numeric::scale_type{scale * 3});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expect);
 
     input = cudf::test::fixed_point_column_wrapper<RepType>(
-      {-10, 1, 33, 3, 40, 50, 11000, 0, -3, 50, 10, 4}, numeric::scale_type{scale});
-    expect = cudf::test::fixed_point_column_wrapper<RepType>(
-      {-330, 6000, 11000, 0, -6000, XXX}, {1, 1, 1, 1, 1, 0}, numeric::scale_type{scale * 4});
+      {-10, 1, 33, 3, 40, 50, 1000, 0, -3, 50, 10, 4}, numeric::scale_type{scale});
+    expect = cudf::test::fixed_point_column_wrapper<RepType>({rescale(-330, 3, 4),
+                                                              rescale(6000, 3, 4),
+                                                              rescale(1000, 1, 4),
+                                                              rescale(0, 1, 4),
+                                                              rescale(-6000, 4, 4),
+                                                              XXX},
+                                                             {1, 1, 1, 1, 1, 0},
+                                                             numeric::scale_type{scale * 4});
     result = cudf::segmented_reduce(input, d_offsets, *agg, out_type, cudf::null_policy::INCLUDE);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expect);
     result = cudf::segmented_reduce(input, d_offsets, *agg, out_type, cudf::null_policy::EXCLUDE);

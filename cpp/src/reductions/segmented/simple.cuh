@@ -46,6 +46,8 @@ namespace detail {
  *
  * @tparam Leaf The leaf of `cudf::detail::algebra` to reduce with. Its `value_type` is the
  *              input column data-type and its `state_type` the output data-type.
+ * @tparam ScalarElementType The element type of the optional `init` scalar (e.g. a fixed-point
+ *                           type when `Leaf::value_type` is its representation type).
  *
  * @param col Input column of data to reduce
  * @param offsets Indices to segment boundaries
@@ -55,7 +57,7 @@ namespace detail {
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return Output column in device memory
  */
-template <algebra::commutative_monoid Leaf>
+template <algebra::commutative_monoid Leaf, typename ScalarElementType = typename Leaf::value_type>
 std::unique_ptr<column> simple_segmented_reduction(
   column_view const& col,
   device_span<size_type const> offsets,
@@ -74,7 +76,7 @@ std::unique_ptr<column> simple_segmented_reduction(
   // The initial value is a state, supplied as a scalar of the element type
   ResultType initial_value = [&] {
     if (init.has_value() && init.value().get().is_valid(stream)) {
-      using ScalarType = cudf::scalar_type_t<InputType>;
+      using ScalarType = cudf::scalar_type_t<ScalarElementType>;
       auto input_value = static_cast<ScalarType const*>(&init.value().get())->value(stream);
       return static_cast<ResultType>(input_value);
     } else {
@@ -196,13 +198,14 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
 {
   using RepType = device_storage_type_t<InputType>;
   using Algebra = algebra::algebra_for_t<K, RepType, RepType>;
-  auto result = simple_segmented_reduction<Algebra>(col, offsets, null_handling, init, stream, mr);
+  auto result =
+    simple_segmented_reduction<Algebra, InputType>(col, offsets, null_handling, init, stream, mr);
   auto const input_scale = col.type().scale();
   auto const scale       = [&] {
     auto const leaf = Algebra{};
     if constexpr (algebra::scale_depends_on_count<Algebra>) {
       // The segments' results have different scales (a product). The scale of the output
-      // column is that of the segment with the most valid elements.
+      // column is that of the segment with the most combined elements.
       cuda::device_buffer<size_type> const counts =
         cudf::reduction::detail::segmented_counts(col.null_mask(),
                                                   col.has_nulls(),
@@ -211,24 +214,36 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
                                                   stream,
                                                   cudf::get_current_device_resource_ref());
 
+      auto const init_count = size_type{init.has_value() ? 1 : 0};
       auto const max_count =
         thrust::reduce(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                        counts.begin(),
                        counts.end(),
                        size_type{0},
-                       cuda::maximum<size_type>{});
+                       cuda::maximum<size_type>{}) +
+        init_count;
 
       auto const new_scale =
         numeric::scale_type{algebra::result_scale(leaf, input_scale, max_count)};
 
-      // adjust values in each segment to match the new scale
-      auto const d_col = column_device_view::create(col, stream);
-      thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                        d_col->begin<InputType>(),
-                        d_col->end<InputType>(),
-                        d_col->begin<InputType>(),
-                        cuda::proclaim_return_type<InputType>(
-                          [new_scale] __device__(auto fp) { return fp.rescaled(new_scale); }));
+      // Rescale each segment's reduced value from its own element-count scale to `new_scale`.
+      auto const num_segments = result->size();
+      auto* out_data          = result->mutable_view().template data<RepType>();
+      thrust::transform(
+        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        cuda::counting_iterator<size_type>{0},
+        cuda::counting_iterator<size_type>{num_segments},
+        out_data,
+        [out_data, counts = counts.data(), init_count, input_scale, new_scale, leaf] __device__(
+          size_type idx) {
+          auto const seg_count = counts[idx] + init_count;
+          if (seg_count == 0) { return out_data[idx]; }
+          auto const seg_scale =
+            numeric::scale_type{algebra::result_scale(leaf, input_scale, seg_count)};
+          return InputType{numeric::scaled_integer<RepType>{out_data[idx], seg_scale}}
+            .rescaled(new_scale)
+            .value();
+        });
       return new_scale;
     } else {
       return numeric::scale_type{algebra::result_scale(leaf, input_scale, 0)};
