@@ -44,7 +44,7 @@
  *
  *   // Projection from the state to the aggregation. Either form can be provided, the
  *   // second is for aggregations that read the number of valid elements. The consumer
- *   // supplies this using whichever route it has.
+ *   // supplies the valid count using whichever route it has.
  *   result_type finalize(state_type const&) const;
  *   result_type finalize(state_type const&, size_type valid_count) const;
  *
@@ -53,14 +53,12 @@
  * };
  * @endcode
  *
- * Every leaf is also an aggregation, with itself as its only leaf and its state as its result.
+ * Every leaf satisfies the aggregation concept with itself as its only leaf and its state
+ * as its result.
  *
  * Members are non-static so that a leaf can close over a column, and an aggregation over
- * its parameters. Consumers call the free functions `finalize` and `is_valid` rather than
- * the members, so that the defaults apply.
- *
- * A null element lifts to the identity (`lift_fn`). The validity of a result is not part
- * of the state: it follows from the valid count, through `is_valid`.
+ * its parameters. Consumers of the algebra should, however, call the free matching free
+ * functions that dispatch appropriately and apply defaults.
  */
 
 #include <cudf/aggregation.hpp>
@@ -113,13 +111,13 @@ struct single_leaf<leaf_list<Leaf>> {
 }  // namespace impl
 
 /**
- * @brief The leaves of `Aggregation`: its `leaves` member, or itself if it is a leaf.
+ * @brief The leaf monoids of an aggregation.
  */
 template <typename Aggregation>
 using leaves_t = typename impl::leaves_of<Aggregation>::type;
 
 /**
- * @brief The leaf of an aggregation that has exactly one.
+ * @brief The leaf monoid of a singleton aggregation.
  */
 template <typename Aggregation>
 using single_leaf_t = typename impl::single_leaf<leaves_t<Aggregation>>::type;
@@ -138,14 +136,16 @@ concept monoid = requires(Leaf const& leaf,
 };
 
 /**
- * @brief A monoid that reduce-shaped consumers accept: they fold over a permutation of
- * the input.
+ * @brief A monoid with a commutative binary operator.
+ *
+ * Reductions only accept commutative monoids since the underlying CUB primitives require
+ * commutativity of the binary operator.
  */
 template <typename Leaf>
 concept commutative_monoid = monoid<Leaf> and Leaf::commutative;
 
 /**
- * @brief The result of an aggregation, from the state of its leaf.
+ * @brief Compute the result of an aggregation from its state.
  *
  * @param aggregation The aggregation
  * @param state The combined state of the aggregation's leaf
@@ -775,8 +775,9 @@ struct padded_tuple<0, Ts...> {
 /**
  * @brief The state of `direct_product`: a tuple of one state per component, in order.
  *
- * Components are ordered so that there is no padding between them (wider alignment
- * first). If padding follows them, it is the last element of the tuple.
+ * Components must be ordered (checked at compile time) so that there is no padding
+ * between them (wider alignment first). If padding follows them, it is the last element
+ * of the tuple.
  */
 template <typename... States>
   requires(impl::is_packed<States...>())
