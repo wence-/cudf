@@ -6,7 +6,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/kinds.cuh>
 #include <cudf/reduction.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>

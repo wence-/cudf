@@ -7,7 +7,7 @@
 
 #include "nested_types_extrema_utils.cuh"
 
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/kinds.cuh>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/detail/utilities/cuda.cuh>

@@ -24,7 +24,7 @@ namespace detail {
  *
  * @note This policy preserves CUB's architecture-specific tuning, changing only the
  * collective used to combine intermediate states. A leaf of `cudf::detail::algebra` asks
- * for it with a `block_reduce_algorithm` member, when combining its states is expensive.
+ * for it with `prefer_raking_block_reduce`, when combining its states is expensive.
  */
 template <typename State, typename BinaryOp, cub::BlockReduceAlgorithm Algorithm>
 struct block_reduce_policy {

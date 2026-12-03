@@ -6,7 +6,7 @@
 #pragma once
 
 #include <cudf/aggregation.hpp>
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/monoids.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/device_operators.cuh>

@@ -7,7 +7,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
@@ -153,13 +153,12 @@ void reduce_states(InputIterator d_in,
   using BinaryOp       = algebra::combine_fn<Leaf>;
   auto const binary_op = BinaryOp{leaf};
   auto const env       = [&] {
-    if constexpr (requires { Leaf::block_reduce_algorithm; }) {
+    if constexpr (algebra::prefers_raking_block_reduce<Leaf>) {
       return cudf::detail::make_env(
         stream,
         cudf::get_current_device_resource_ref(),
-        cuda::execution::tune(block_reduce_policy<typename Leaf::state_type,
-                                                        BinaryOp,
-                                                        Leaf::block_reduce_algorithm>{}));
+        cuda::execution::tune(
+          block_reduce_policy<typename Leaf::state_type, BinaryOp, cub::BLOCK_REDUCE_RAKING>{}));
     } else {
       return cudf::detail::make_env(stream, cudf::get_current_device_resource_ref());
     }

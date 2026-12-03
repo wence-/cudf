@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/reduction/detail/reduction_policy.cuh>
@@ -117,14 +117,14 @@ void segmented_reduce(InputIterator d_in,
   auto const binary_op    = BinaryOp{leaf};
 
   auto const env = [&] {
-    if constexpr (requires { Leaf::block_reduce_algorithm; }) {
+    if constexpr (algebra::prefers_raking_block_reduce<Leaf>) {
       return cudf::detail::make_env(
         stream,
         mr.get_temporary_mr(),
         cuda::execution::tune(segmented_block_reduce_policy<typename Leaf::state_type,
                                                             cuda::std::iter_value_t<OffsetIterator>,
                                                             BinaryOp,
-                                                            Leaf::block_reduce_algorithm>{}));
+                                                            cub::BLOCK_REDUCE_RAKING>{}));
     } else {
       return cudf::detail::make_env(stream, mr.get_temporary_mr());
     }

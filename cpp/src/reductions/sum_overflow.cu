@@ -29,6 +29,19 @@ namespace cudf::reduction::detail {
 
 namespace {
 
+template <typename DeviceType>
+struct null_aware_to_sum_overflow {
+  cudf::column_device_view dcol;
+
+  CUDF_HOST_DEVICE null_aware_to_sum_overflow(cudf::column_device_view const& d) : dcol{d} {}
+
+  __device__ sum_overflow_result<DeviceType> operator()(cudf::size_type idx) const
+  {
+    return dcol.is_valid(idx) ? sum_overflow_result<DeviceType>{dcol.element<DeviceType>(idx), 0}
+                              : sum_overflow_result<DeviceType>{DeviceType{0}, 0};
+  }
+};
+
 template <typename Source>
 std::unique_ptr<cudf::scalar> make_sum_overflow_struct_scalar(
   device_storage_type_t<Source> sum_value,

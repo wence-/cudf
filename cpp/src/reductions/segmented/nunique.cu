@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/aggregation/algebra/monoids.cuh>
 #include <cudf/detail/labeling/label_segments.cuh>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/reduction/detail/segmented_reduction.cuh>

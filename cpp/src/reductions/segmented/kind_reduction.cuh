@@ -8,7 +8,7 @@
 #include "compound.cuh"
 #include "simple.cuh"
 
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/kinds.cuh>
 #include <cudf/detail/unary.hpp>
 #include <cudf/reduction/detail/segmented_reduction_functions.hpp>
 #include <cudf/utilities/error.hpp>
@@ -36,6 +36,14 @@
  */
 
 namespace cudf::reduction::detail {
+
+/**
+ * @brief Whether kind `K` over `Source` elements can accumulate in `int64_t` and `double`
+ * states (to widen before casting to the requested output type).
+ */
+template <aggregation::Kind K, typename Source>
+concept widens_in_arithmetic_state =
+  algebra::supported_leaf<K, Source, int64_t> and algebra::supported_leaf<K, Source, double>;
 
 /**
  * @brief The columns that kind `K` reduces by other means than its struct in the algebra
@@ -132,7 +140,7 @@ struct segmented_kind_reduction_fn {
         }
       }
       if constexpr (cudf::concepts::arithmetic<ElementType> and
-                    algebra::accumulates_in_any_state<K, ElementType>) {
+                    widens_in_arithmetic_state<K, ElementType>) {
         // Accumulate in the widest type of the elements' family, then cast to the output type.
         using Wide  = std::conditional_t<cuda::std::is_integral_v<ElementType>, int64_t, double>;
         auto result = reduce_leaf<ElementType, Wide>();

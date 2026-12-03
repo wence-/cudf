@@ -8,7 +8,7 @@
 #include "compute_single_pass_aggs.hpp"
 #include "groupby/common/value_accessor.cuh"
 
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
@@ -61,9 +61,9 @@ template <typename Leaf>
 struct block_reduce_hint {};
 
 template <typename Leaf>
-  requires requires { Leaf::block_reduce_algorithm; }
+  requires algebra::prefers_raking_block_reduce<Leaf>
 struct block_reduce_hint<Leaf> {
-  static constexpr auto block_reduce_algorithm = Leaf::block_reduce_algorithm;
+  static constexpr bool prefer_raking_block_reduce = true;
 };
 
 /// The states of a leaf as a leaf over themselves, for reducing partial states again: lifting
@@ -200,18 +200,13 @@ CUDF_KERNEL void reduce_segments_kernel(size_type num_segments,
   // A leaf can be large (it may close over a row comparator), so the collective reduction
   // refers to the kernel's leaf instead of holding a copy of it.
   auto const op = [&leaf](T const& lhs, T const& rhs) { return leaf.combine(lhs, rhs); };
-  // A leaf may override the algorithm used for parallel reduction within a thread block for
-  // the BlockReduce by defining a static constexpr member `block_reduce_algorithm` selecting
-  // a valid cub::BlockReduceAlgorithm entry. For example, the moments leaf uses
+  // A leaf may request a raking collective for BlockReduce by setting
+  // `prefer_raking_block_reduce = true`. For example, the moments leaf uses
   // BLOCK_REDUCE_RAKING to reduce the amount of arithmetic at the cost of slightly higher
   // latency for under-occupied reductions.
-  constexpr auto block_algorithm = [] {
-    if constexpr (requires { Leaf::block_reduce_algorithm; }) {
-      return Leaf::block_reduce_algorithm;
-    } else {
-      return cub::BLOCK_REDUCE_WARP_REDUCTIONS;
-    }
-  }();
+  constexpr auto block_algorithm = algebra::prefers_raking_block_reduce<Leaf>
+                                     ? cub::BLOCK_REDUCE_RAKING
+                                     : cub::BLOCK_REDUCE_WARP_REDUCTIONS;
   using segment_reduce =
     cuda::std::conditional_t<threads_per_segment == cudf::detail::warp_size,
                              cub::WarpReduce<T, cudf::detail::warp_size>,

@@ -6,7 +6,7 @@
 #include "reductions/nested_types_extrema_utils.cuh"
 
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/aggregation/algebra.cuh>
+#include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/structs/detail/scan.hpp>

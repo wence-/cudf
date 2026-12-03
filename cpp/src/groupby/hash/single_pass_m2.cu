@@ -7,6 +7,7 @@
 #include "single_pass_reductions.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/aggregation/algebra/monoids.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
