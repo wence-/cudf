@@ -21,19 +21,21 @@ namespace cudf::detail::algebra {
 
 /// MEAN
 template <typename Source, typename Result>
-  requires device_operator_for<DeviceSum, Source, Result>
+  requires device_operator_for<DeviceSum, Source, Result> and
+           requires(Result const& sum, size_type count) { static_cast<Result>(sum / count); }
 struct mean {
   using leaves      = leaf_list<sum<Source, Result>>;
   using result_type = Result;
 
   CUDF_HOST_DEVICE constexpr result_type finalize(Result const& sum, size_type valid_count) const
   {
-    return sum / valid_count;
+    return static_cast<result_type>(sum / valid_count);
   }
 };
 
 /// VARIANCE
 template <typename Source, cuda::std::floating_point Result>
+  requires requires { typename moments<Source, Result>; }
 struct variance {
   using leaves      = leaf_list<moments<Source, Result>>;
   using result_type = Result;
@@ -58,6 +60,7 @@ struct variance {
 
 /// STD
 template <typename Source, cuda::std::floating_point Result>
+  requires requires { typename moments<Source, Result>; }
 struct standard_deviation {
   using leaves      = leaf_list<moments<Source, Result>>;
   using result_type = Result;

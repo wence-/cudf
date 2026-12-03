@@ -163,7 +163,7 @@ struct scan_dispatcher {
     if constexpr (std::is_same_v<T, cudf::struct_view>) {
       return K == aggregation::MIN || K == aggregation::MAX;
     } else {
-      return algebra::supported<K, T, T> && !cudf::is_dictionary<T>();
+      return algebra::supported<K, T, T>;
     }
   }
 

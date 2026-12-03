@@ -14,6 +14,7 @@
 #include <cudf/detail/aggregation/algebra/concepts.cuh>
 #include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/reduction/detail/sum_overflow.cuh>
+#include <cudf/utilities/concepts.hpp>
 
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
@@ -27,11 +28,21 @@ namespace cudf::detail::algebra {
 
 /**
  * @brief Whether `Operator`, one of the `Device*` operators, combines states of type
- * `State` lifted by a cast from `Source`.
+ * `State` lifted by a conversion from `Source`.
+ *
+ * Leaves operate on unpacked storage/element types: `dictionary32` (keys must be looked up)
+ * and `fixed_point` (consumers unwrap to the representation type, since `Device*::identity`
+ * does not support `fixed_point`) are excluded.
  */
 template <typename Operator, typename Source, typename State>
-concept device_operator_for = cuda::std::is_invocable_v<Operator, State, State> and
-                              requires(Source const& value) { static_cast<State>(value); };
+concept device_operator_for =
+  not cudf::concepts::nested<Source> and not cudf::concepts::nested<State> and
+  not cudf::concepts::dictionary<Source> and not cudf::concepts::dictionary<State> and
+  not cudf::concepts::fixed_point<Source> and not cudf::concepts::fixed_point<State> and
+  cuda::std::convertible_to<Source, State> and cuda::std::is_invocable_v<Operator, State, State> and
+  requires {
+    { Operator::template identity<State>() } -> cuda::std::convertible_to<State>;
+  };
 
 /**
  * @brief A commutative monoid whose lift is a cast to `State` and whose combine and
@@ -127,7 +138,8 @@ struct bitwise {
 
 /// SUM_OF_SQUARES
 template <typename Source, typename State>
-  requires device_operator_for<DeviceSum, Source, State>
+  requires device_operator_for<DeviceSum, Source, State> and
+           requires(State const& x) { static_cast<State>(x * x); }
 struct sum_of_squares : device_operator_monoid<DeviceSum, Source, State> {
   CUDF_HOST_DEVICE constexpr State lift(Source const& value) const
   {
@@ -173,6 +185,8 @@ template <typename Source,
           cuda::std::floating_point Result,
           typename Count        = size_type,
           bool NonFiniteM2IsNaN = false>
+  requires(not cudf::concepts::nested<Source> and not cudf::concepts::dictionary<Source> and
+           not cudf::concepts::fixed_point<Source> and cuda::std::convertible_to<Source, Result>)
 struct moments {
   using value_type = Source;
   using state_type = moments_state<Result, Count>;
@@ -259,7 +273,7 @@ struct moments {
  * @brief SUM_OVERFLOW: the wrapping sum of the elements and the net number of times it
  * has wrapped.
  */
-template <typename Source>
+template <cuda::std::signed_integral Source>
 struct sum_overflow {
   using value_type = Source;
   using state_type = cudf::reduction::detail::sum_overflow_result<Source>;
